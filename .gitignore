@@ -1,0 +1,31 @@
+# Rust build outputs
+/copycat/target/
+/launcher/target/
+**/target/
+**/*.rs.bak
+
+# OCR models & runtime binaries (not committed; see README)
+/copycat/models/*.onnx
+/copycat/models/*.txt
+/copycat/runtime/*.dll
+/copycat/engine/models/*.onnx
+/copycat/engine/models/*.txt
+
+# Packaged installers & runtime artifacts
+/copycat/dist/*.exe
+/copycat/dist/*.bmp
+/copycat/dist/*.log
+*.log
+last_capture.bmp
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# IDE & OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

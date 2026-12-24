@@ -1,0 +1,707 @@
+//! 原生 Rust + ONNX Runtime（动态加载 onnxruntime.dll）的 PP-OCRv5/v4 离线引擎。
+//!
+//! 特性：
+//! - 优先加载 PP-OCRv5（18,383 字符字典，完整覆盖希腊字母、上下标与常用数学符号，手写体大幅增强）
+//! - 支持可选的用户覆盖模型目录（`<data_dir>/models` 或 `exe/models`），可自行放入 server 级大模型
+//! - 兼容回退 PP-OCRv4（若仅存在旧模型）
+//! - 自适应留白边框 + 小图放大 + `box_thresh` + 竖排旋转 + 多栏 XY-Cut 阅读顺序
+
+mod det;
+mod img;
+mod rec;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use ort::{
+    environment::Environment,
+    session::{builder::GraphOptimizationLevel, Session},
+    value::Tensor,
+};
+
+use crate::capture::Frame;
+use crate::ocr::types::{PLine, RawOcrOutput};
+
+/// 检测模型最长边上限（1920：1080p 原尺寸无损）
+const MAX_SIDE: usize = 1920;
+/// 识别模型固定输入高度（PP-OCRv4/v5 约束）
+const REC_HEIGHT: usize = 48;
+/// 识别模型单行最大宽度
+const MAX_REC_WIDTH: usize = 2000;
+/// 最小保留置信度（常规行 0.62；单独代码括号/数学符号 0.42，避免 `}` / `∫` 被丢弃）
+const MIN_CONF: f32 = 0.62;
+const MIN_CONF_SYMBOL: f32 = 0.42;
+/// 动态 batch 大小上限
+const MAX_BATCH: usize = 8;
+/// 最大允许解码/推理像素数（防止超大异常图片耗尽内存）
+const MAX_PIXELS: u64 = 40_000_000;
+
+#[derive(Clone, Debug)]
+struct ModelSet {
+    label: &'static str,
+    det: PathBuf,
+    rec: PathBuf,
+    dict: PathBuf,
+}
+
+struct NativeEngine {
+    _env: Environment,
+    label: &'static str,
+    det: Session,
+    rec: Session,
+    det_in: String,
+    rec_in: String,
+    chars: Vec<String>,
+}
+
+static ENGINE: Mutex<Option<NativeEngine>> = Mutex::new(None);
+
+/// 定位 onnxruntime.dll
+pub fn find_dll() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("COPYCAT_ORT_DLL") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.parent();
+    for _ in 0..5 {
+        if let Some(d) = cur {
+            for c in [
+                d.join("onnxruntime.dll"),
+                d.join("runtime").join("onnxruntime.dll"),
+                d.join("engine").join("onnxruntime.dll"),
+            ] {
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+            cur = d.parent();
+        }
+    }
+    None
+}
+
+fn check_model_dir(dir: &std::path::Path) -> Option<ModelSet> {
+    let dict_v5 = dir.join("ppocrv5_keys.txt");
+    if dict_v5.is_file() {
+        // 1) 优先 PP-OCRv5 server（若用户自行放入 data_dir/models）
+        let det_srv = dir.join("ch_PP-OCRv5_det_server.onnx");
+        let rec_srv = dir.join("ch_PP-OCRv5_rec_server.onnx");
+        if det_srv.is_file() && rec_srv.is_file() {
+            return Some(ModelSet {
+                label: "native-ort-v5-server",
+                det: det_srv,
+                rec: rec_srv,
+                dict: dict_v5,
+            });
+        }
+        let det_m = dir.join("ch_PP-OCRv5_det_mobile.onnx");
+        let rec_m = dir.join("ch_PP-OCRv5_rec_mobile.onnx");
+        if det_m.is_file() && rec_m.is_file() {
+            return Some(ModelSet {
+                label: "native-ort-v5",
+                det: det_m,
+                rec: rec_m,
+                dict: dict_v5,
+            });
+        }
+    }
+
+    // 2) 兼容回退 PP-OCRv4
+    let det_v4 = dir.join("ch_PP-OCRv4_det_infer.onnx");
+    let rec_v4 = dir.join("ch_PP-OCRv4_rec_infer.onnx");
+    let dict_v4 = dir.join("ppocr_keys_v1.txt");
+    if det_v4.is_file() && rec_v4.is_file() && dict_v4.is_file() {
+        return Some(ModelSet {
+            label: "native-ort-v4",
+            det: det_v4,
+            rec: rec_v4,
+            dict: dict_v4,
+        });
+    }
+    None
+}
+
+/// 定位最佳可用模型集（优先用户自定义 `<data_dir>/models`，其次随包 `models/` 或 `engine/models/`）。
+fn find_models() -> Option<ModelSet> {
+    if let Ok(custom) = std::env::var("COPYCAT_MODELS_DIR") {
+        if let Some(ms) = check_model_dir(std::path::Path::new(&custom)) {
+            return Some(ms);
+        }
+    }
+    let user_models = crate::core::config::data_dir().join("models");
+    if let Some(ms) = check_model_dir(&user_models) {
+        return Some(ms);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.parent();
+    for _ in 0..5 {
+        if let Some(d) = cur {
+            for cand in [d.join("models"), d.join("engine").join("models")] {
+                if let Some(ms) = check_model_dir(&cand) {
+                    return Some(ms);
+                }
+            }
+            cur = d.parent();
+        }
+    }
+    None
+}
+
+pub fn available() -> bool {
+    find_dll().is_some() && find_models().is_some()
+}
+
+pub fn backend_name() -> &'static str {
+    find_models().map(|m| m.label).unwrap_or("none")
+}
+
+fn ensure_loaded<'a>(slot: &'a mut Option<NativeEngine>) -> Result<&'a mut NativeEngine, String> {
+    if slot.is_some() {
+        return Ok(slot.as_mut().unwrap());
+    }
+    let dll = find_dll().ok_or("找不到 onnxruntime.dll")?;
+    let ms = find_models().ok_or("找不到 PP-OCRv5/v4 模型目录")?;
+
+    let env = ort::init_from(&dll)
+        .map_err(|e| format!("加载 onnxruntime.dll 失败: {e}"))?
+        .with_name("copycat")
+        .build()
+        .map_err(|e| format!("初始化 ONNX 环境失败: {e}"))?;
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 6))
+        .unwrap_or(4);
+
+    let det = Session::builder(&env)
+        .map_err(|e| format!("创建 det Session 失败: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| format!("设置 det 优化级别失败: {e}"))?
+        .with_intra_threads(threads)
+        .map_err(|e| format!("设置 det 线程数失败: {e}"))?
+        .commit_from_file(&ms.det)
+        .map_err(|e| format!("加载 det 模型失败: {e}"))?;
+
+    let rec = Session::builder(&env)
+        .map_err(|e| format!("创建 rec Session 失败: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| format!("设置 rec 优化级别失败: {e}"))?
+        .with_intra_threads(threads)
+        .map_err(|e| format!("设置 rec 线程数失败: {e}"))?
+        .commit_from_file(&ms.rec)
+        .map_err(|e| format!("加载 rec 模型失败: {e}"))?;
+
+    let keys_txt = std::fs::read_to_string(&ms.dict)
+        .map_err(|e| format!("读取字符字典失败: {e}"))?;
+    let mut chars = Vec::with_capacity(keys_txt.lines().count() + 2);
+    chars.push("blank".to_string());
+    for line in keys_txt.lines() {
+        chars.push(line.trim_end_matches('\r').to_string());
+    }
+    chars.push(" ".to_string());
+
+    let det_in = det.inputs()[0].name().to_string();
+    let rec_in = rec.inputs()[0].name().to_string();
+
+    *slot = Some(NativeEngine {
+        _env: env,
+        label: ms.label,
+        det,
+        rec,
+        det_in,
+        rec_in,
+        chars,
+    });
+    Ok(slot.as_mut().unwrap())
+}
+
+pub fn warmup() -> Result<(), String> {
+    let mut g = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let eng = ensure_loaded(&mut g)?;
+    crate::core::log::log(&format!(
+        "native ocr loaded: {} (vocab={})",
+        eng.label,
+        eng.chars.len()
+    ));
+    Ok(())
+}
+
+/// 执行纯 OCR 检测与识别（不做业务后处理），返回原始行及统计信息供 `pipeline` 评估与后处理。
+pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
+    if frame.width <= 0 || frame.height <= 0 {
+        return Err("空图像".to_string());
+    }
+    let pixels = (frame.width as u64) * (frame.height as u64);
+    if pixels > MAX_PIXELS {
+        return Err("选区过大（超过 4000 万像素上限）".to_string());
+    }
+    let mut g = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    let eng = ensure_loaded(&mut g)?;
+
+    // 1) 转 RGB；大图按面积缩小，小字号紧贴截图适度放大（提高公式/下标/小字检测召回）
+    let (orig_w, orig_h) = (frame.width as usize, frame.height as usize);
+    let expected_len = orig_w
+        .checked_mul(orig_h)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "图像尺寸溢出".to_string())?;
+    if frame.bgra.len() < expected_len {
+        return Err("图像缓冲区长度不足".to_string());
+    }
+    let mut rgb = img::bgra_to_rgb(&frame.bgra, orig_w, orig_h);
+    let (mut sw, mut sh) = (orig_w, orig_h);
+    let mut scale = 1.0f32;
+    if sw.max(sh) > MAX_SIDE {
+        scale = MAX_SIDE as f32 / sw.max(sh) as f32;
+        let nw = ((sw as f32 * scale) as usize).max(1);
+        let nh = ((sh as f32 * scale) as usize).max(1);
+        rgb = img::resize_rgb_box(&rgb, sw, sh, nw, nh);
+        sw = nw;
+        sh = nh;
+    } else if sh < 120 && sw.max(sh) < 600 {
+        let up = (64.0 / sh.max(16) as f32).clamp(1.25, 2.5);
+        let nw = ((sw as f32 * up).round() as usize).min(MAX_SIDE);
+        let nh = ((sh as f32 * up).round() as usize).min(MAX_SIDE);
+        if nw > sw && nh > sh {
+            scale = nw as f32 / sw as f32;
+            rgb = img::resize_rgb_bilinear(&rgb, sw, sh, nw, nh);
+            sw = nw;
+            sh = nh;
+        }
+    }
+
+    // 2) 四周自适应底色留白（防止紧贴文字框拖选时首尾字符被 DBNet 切掉）
+    let border_pad = if sw.min(sh) < 80 { 16usize } else { 12usize };
+    let (padded_rgb, pw, ph) = img::pad_rgb_adaptive(&rgb, sw, sh, border_pad);
+
+    // 3) 文字检测 + 多栏 XY-Cut 阅读顺序排序
+    let det_res = det::detect_boxes(&mut eng.det, &eng.det_in, &padded_rgb, pw, ph)?;
+    if det_res.boxes.is_empty() {
+        return Ok(RawOcrOutput::default());
+    }
+    let total_boxes = det_res.boxes.len();
+
+    // 4) 裁剪（倾斜 8°~45° 旋转矫正 / 竖排逆时针 90°）并缩放到 REC_HEIGHT=48
+    struct CropItem {
+        orig_box: [f32; 4],
+        nw: usize,
+        rgb48: Vec<u8>,
+    }
+    let mut crops: Vec<CropItem> = Vec::with_capacity(det_res.boxes.len());
+    let pad = 2.0f32;
+    let inv_scale = 1.0 / scale;
+    let bp = border_pad as f32;
+
+    for b in det_res.boxes {
+        let x1p = (b.box4[0] - pad).round().clamp(0.0, pw as f32) as usize;
+        let y1p = (b.box4[1] - pad).round().clamp(0.0, ph as f32) as usize;
+        let x2p = (b.box4[2] + pad).round().clamp(0.0, pw as f32) as usize;
+        let y2p = (b.box4[3] + pad).round().clamp(0.0, ph as f32) as usize;
+        if x2p <= x1p + 2 || y2p <= y1p + 2 {
+            continue;
+        }
+        let (mut crop_rgb, mut cw, mut ch) = if let Some(rot) = b.rot {
+            img::crop_rotated_rgb(&padded_rgb, pw, ph, &rot, det::UNCLIP_RATIO, MAX_SIDE, pad)
+        } else {
+            img::crop_rgb_rect(&padded_rgb, pw, ph, x1p, y1p, x2p, y2p)
+        };
+        if b.vertical {
+            let (rot_rgb, rw, rh) = img::rotate_90_ccw(&crop_rgb, cw, ch);
+            crop_rgb = rot_rgb;
+            cw = rw;
+            ch = rh;
+        }
+        if cw < 3 || ch < 3 {
+            continue;
+        }
+        // 剥离边缘表格分隔线并收紧过厚垂直空白（保持 >=16% 墨迹边距），提升 } / 表格短词识别率
+        let (refined_rgb, rcw, rch) = img::refine_crop_rgb(&crop_rgb, cw, ch);
+        let nw = (((rcw as f32 * REC_HEIGHT as f32) / rch as f32).round() as usize)
+            .clamp(1, MAX_REC_WIDTH);
+        let rgb48 = img::resize_rgb_adaptive(&refined_rgb, rcw, rch, nw, REC_HEIGHT);
+
+        // 映射回原始截图坐标（减去留白边框与缩放系数）
+        let ox1 = ((x1p as f32 - bp) * inv_scale).clamp(0.0, orig_w as f32);
+        let oy1 = ((y1p as f32 - bp) * inv_scale).clamp(0.0, orig_h as f32);
+        let ox2 = ((x2p as f32 - bp) * inv_scale).clamp(0.0, orig_w as f32);
+        let oy2 = ((y2p as f32 - bp) * inv_scale).clamp(0.0, orig_h as f32);
+        crops.push(CropItem {
+            orig_box: [ox1, oy1, ox2, oy2],
+            nw,
+            rgb48,
+        });
+    }
+    if crops.is_empty() {
+        return Ok(RawOcrOutput {
+            total_boxes,
+            has_vertical: det_res.has_vertical,
+            multi_column: det_res.multi_column,
+            ..Default::default()
+        });
+    }
+
+    // 5) 按宽度分桶动态 batch 识别（batch <= 8，降低 padding 浪费）
+    let mut order: Vec<usize> = (0..crops.len()).collect();
+    order.sort_by_key(|&i| crops[i].nw);
+
+    let mut results: Vec<Option<(String, f32, usize)>> = vec![None; crops.len()];
+    let mut idx = 0usize;
+    while idx < order.len() {
+        let start = idx;
+        let min_w = crops[order[start]].nw;
+        idx += 1;
+        while idx < order.len() && (idx - start) < MAX_BATCH {
+            let w = crops[order[idx]].nw;
+            if w > (min_w as f32 * 1.5 + 32.0) as usize {
+                break;
+            }
+            idx += 1;
+        }
+        let bucket = &order[start..idx];
+        let batch_w = bucket.iter().map(|&ci| crops[ci].nw).max().unwrap_or(1);
+        let bsz = bucket.len();
+
+        let mut input = vec![0.0f32; bsz * 3 * REC_HEIGHT * batch_w];
+        let plane = REC_HEIGHT * batch_w;
+        for (bi, &ci) in bucket.iter().enumerate() {
+            let c = &crops[ci];
+            let base = bi * 3 * plane;
+            for y in 0..REC_HEIGHT {
+                for x in 0..c.nw {
+                    let s = (y * c.nw + x) * 3;
+                    let d = y * batch_w + x;
+                    input[base + d] = (c.rgb48[s] as f32 / 255.0 - 0.5) / 0.5;
+                    input[base + plane + d] = (c.rgb48[s + 1] as f32 / 255.0 - 0.5) / 0.5;
+                    input[base + 2 * plane + d] = (c.rgb48[s + 2] as f32 / 255.0 - 0.5) / 0.5;
+                }
+            }
+        }
+
+        let tensor = Tensor::from_array(([bsz, 3, REC_HEIGHT, batch_w], input))
+            .map_err(|e| format!("构建 rec 输入张量失败: {e}"))?;
+        let outs = eng
+            .rec
+            .run(ort::inputs![eng.rec_in.as_str() => tensor])
+            .map_err(|e| format!("rec 推理失败: {e}"))?;
+        let (shape, probs) = outs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("提取 rec 输出失败: {e}"))?;
+        if shape.len() != 3 || shape[1] <= 0 || shape[2] <= 0 {
+            return Err(format!("rec 输出维度异常: {shape:?}"));
+        }
+        let seq_len = shape[1] as usize;
+        let vocab = shape[2] as usize;
+        let needed = bsz
+            .checked_mul(seq_len)
+            .and_then(|n| n.checked_mul(vocab))
+            .ok_or_else(|| "rec 输出尺寸溢出".to_string())?;
+        if probs.len() < needed {
+            return Err("rec 输出缓冲区长度不足".to_string());
+        }
+
+        for (bi, &ci) in bucket.iter().enumerate() {
+            let slice = &probs[bi * seq_len * vocab..(bi + 1) * seq_len * vocab];
+            let (text, conf, _min_c, low_chars) = rec::ctc_decode_stats(slice, seq_len, vocab, &eng.chars);
+            results[ci] = Some((text, conf, low_chars));
+        }
+    }
+
+    // 6) 分层置信度过滤：保留有效行，同时统计因低置信度被过滤的框数与字符级低置信占比供上层评估 AI 回退
+    let mut lines = Vec::new();
+    let mut dropped_low_conf = 0usize;
+    let mut total_chars = 0usize;
+    let mut total_low_chars = 0usize;
+    let mut min_line_conf = 1.0f32;
+    for (ci, c) in crops.iter().enumerate() {
+        if let Some((text, conf, low_chars)) = results[ci].take() {
+            if text.trim().is_empty() || rec::is_garbage(&text) {
+                continue;
+            }
+            let threshold = if rec::is_kept_single_symbol(&text) {
+                MIN_CONF_SYMBOL
+            } else {
+                MIN_CONF
+            };
+            if conf < threshold {
+                dropped_low_conf += 1;
+                continue;
+            }
+            let rconf = (conf * 1000.0).round() / 1000.0;
+            total_chars += text.chars().count();
+            total_low_chars += low_chars;
+            if !(rec::is_kept_single_symbol(&text)) && rconf < min_line_conf {
+                min_line_conf = rconf;
+            }
+            lines.push(PLine {
+                text,
+                left: c.orig_box[0],
+                top: c.orig_box[1],
+                right: c.orig_box[2],
+                bottom: c.orig_box[3],
+                conf: rconf,
+            });
+        }
+    }
+    let low_char_ratio = if total_chars > 0 {
+        total_low_chars as f32 / total_chars as f32
+    } else {
+        0.0
+    };
+    let eff_min_line_conf = if lines.is_empty() { 0.0 } else { min_line_conf };
+
+    Ok(RawOcrOutput {
+        lines,
+        dropped_low_conf,
+        total_boxes,
+        has_vertical: det_res.has_vertical,
+        multi_column: det_res.multi_column,
+        low_char_ratio,
+        min_line_conf: eff_min_line_conf,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_png_frame(path: &std::path::Path) -> Frame {
+        let f = std::fs::File::open(path).unwrap();
+        let mut dec = png::Decoder::new(std::io::BufReader::new(f));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let bytes = &buf[..info.buffer_size()];
+        let (w, h) = (info.width as usize, info.height as usize);
+        let mut bgra = vec![0u8; w * h * 4];
+        let set = |bgra: &mut [u8], i: usize, r: u8, g: u8, b: u8| {
+            bgra[i * 4] = b;
+            bgra[i * 4 + 1] = g;
+            bgra[i * 4 + 2] = r;
+            bgra[i * 4 + 3] = 255;
+        };
+        match info.color_type {
+            png::ColorType::Rgba => {
+                for i in 0..w * h {
+                    set(&mut bgra, i, bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2]);
+                }
+            }
+            png::ColorType::Rgb => {
+                for i in 0..w * h {
+                    set(&mut bgra, i, bytes[i * 3], bytes[i * 3 + 1], bytes[i * 3 + 2]);
+                }
+            }
+            png::ColorType::Grayscale => {
+                for i in 0..w * h {
+                    let v = bytes[i];
+                    set(&mut bgra, i, v, v, v);
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                for i in 0..w * h {
+                    let v = bytes[i * 2];
+                    set(&mut bgra, i, v, v, v);
+                }
+            }
+            other => panic!("unsupported png color type: {other:?}"),
+        }
+        Frame {
+            width: w as i32,
+            height: h as i32,
+            bgra,
+        }
+    }
+
+    /// 回归对比测试（默认忽略，手动运行）：
+    /// 可通过 COPYCAT_MODELS_DIR 指定 v4 或 v5 模型目录进行 A/B 评测。
+    #[test]
+    #[ignore]
+    fn native_synth_corpus_accuracy() {
+        let ws = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let dll = ws.join("copycat/runtime/onnxruntime.dll");
+        assert!(dll.exists(), "onnxruntime.dll not found: {}", dll.display());
+        std::env::set_var("COPYCAT_ORT_DLL", &dll);
+        assert!(available(), "native engine unavailable (models?)");
+        let t0 = std::time::Instant::now();
+        warmup().expect("warmup");
+        eprintln!("backend={} warmup={}ms", backend_name(), t0.elapsed().as_millis());
+        let dir = ws.join("_tools/synth");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                if p.extension().map(|x| x == "png").unwrap_or(false) {
+                    Some(p.file_stem().unwrap().to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        let mut out = serde_json::Map::new();
+        for name in names {
+            let path = dir.join(format!("{name}.png"));
+            let frame = load_png_frame(&path);
+            let t = std::time::Instant::now();
+            let raw = recognize_raw(&frame).expect("recognize_raw");
+            let lines = crate::ocr::postfix::run(raw.lines.clone(), "all");
+            let ms = t.elapsed().as_millis();
+            let text: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+            eprintln!(
+                "NATIVE {name} {ms}ms lines={} dropped={} multi_col={} vert={}\n{}",
+                text.len(),
+                raw.dropped_low_conf,
+                raw.multi_column,
+                raw.has_vertical,
+                text.join("\n")
+            );
+            out.insert(
+                name,
+                serde_json::json!({
+                    "ms": ms as u64,
+                    "lines": text,
+                    "dropped": raw.dropped_low_conf,
+                    "multi_column": raw.multi_column,
+                    "has_vertical": raw.has_vertical,
+                    "text": text.join("\n")
+                }),
+            );
+        }
+        // 附加实拍手写 / 公式 / 复杂截图
+        for real in [
+            "handwriting_test.png",
+            "math_line.png",
+            "course_test.png",
+            "course_test_dark.png",
+            "brace_capture.png",
+            "dense_capture.png",
+            "f_capture.png",
+        ] {
+            let p = ws.join("_tools").join(real);
+            if !p.is_file() {
+                continue;
+            }
+            let frame = load_png_frame(&p);
+            let t = std::time::Instant::now();
+            let raw = recognize_raw(&frame).expect("recognize_raw real");
+            let q = crate::ocr::types::assess_with_stats(&raw.lines, raw.dropped_low_conf, raw.total_boxes);
+            let ms = t.elapsed().as_millis();
+            let text: Vec<&str> = raw.lines.iter().map(|l| l.text.as_str()).collect();
+            eprintln!(
+                "REAL {real} {ms}ms lines={} dropped={} q={:.2}({})\n{}",
+                text.len(),
+                raw.dropped_low_conf,
+                q.score,
+                q.reason,
+                text.join("\n")
+            );
+            out.insert(
+                format!("real:{real}"),
+                serde_json::json!({
+                    "ms": ms as u64,
+                    "lines": text,
+                    "dropped": raw.dropped_low_conf,
+                    "q_score": q.score,
+                    "q_reason": q.reason,
+                    "text": text.join("\n")
+                }),
+            );
+        }
+        let tag = std::env::var("COPYCAT_EVAL_OUT")
+            .unwrap_or_else(|_| "native_synth_out.json".to_string());
+        let outp = ws.join("_tools").join(tag);
+        std::fs::write(&outp, serde_json::to_string_pretty(&out).unwrap()).unwrap();
+        eprintln!("wrote {}", outp.display());
+    }
+
+    /// 难度梯度全链路评测（recognize_raw -> assess_with_stats -> postfix -> clean::process）
+    #[test]
+    #[ignore]
+    fn gradient_eval_pipeline() {
+        let ws = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let dll = ws.join("copycat/runtime/onnxruntime.dll");
+        std::env::set_var("COPYCAT_ORT_DLL", &dll);
+        assert!(available(), "native engine unavailable");
+        let t0 = std::time::Instant::now();
+        warmup().expect("warmup");
+        eprintln!("backend={} warmup={}ms", backend_name(), t0.elapsed().as_millis());
+
+        let gdir = ws.join("_tools/grad_eval");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(gdir.join("manifest.json")).unwrap())
+                .unwrap();
+        let cases = manifest["cases"].as_array().unwrap();
+        let mut results = Vec::new();
+        for c in cases {
+            let id = c["id"].as_str().unwrap();
+            let file = c["file"].as_str().unwrap();
+            let pm = c["post_mode"].as_str().unwrap_or("general");
+            let frame = load_png_frame(&gdir.join(file));
+            let t = std::time::Instant::now();
+            let raw = recognize_raw(&frame).expect("recognize_raw");
+            let q = crate::ocr::types::assess_with_detail(
+                &raw.lines,
+                raw.dropped_low_conf,
+                raw.total_boxes,
+                raw.low_char_ratio,
+                raw.min_line_conf,
+            );
+            let post = crate::ocr::postfix::run(raw.lines.clone(), pm);
+            let ocr_lines: Vec<crate::ocr::OcrLine> =
+                post.iter().map(crate::ocr::OcrLine::from).collect();
+            let mut cfg = crate::core::config::Config::default();
+            cfg.post_mode = pm.to_string();
+            let final_text = crate::text::clean::process(&ocr_lines, &cfg);
+            let raw_text = raw
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let is_math = crate::ocr::rules::looks_like_math_or_code(&raw_text);
+            let ms = t.elapsed().as_millis() as u64;
+            let avg_conf = if raw.lines.is_empty() {
+                0.0
+            } else {
+                raw.lines.iter().map(|l| l.conf).sum::<f32>() / raw.lines.len() as f32
+            };
+            let would_ai = q.score < cfg.ai_fallback_score || (is_math && q.score < 0.88);
+            results.push(serde_json::json!({
+                "id": id,
+                "level": c["level"],
+                "category": c["category"],
+                "ms": ms,
+                "raw_lines": raw.lines.len(),
+                "total_boxes": raw.total_boxes,
+                "dropped": raw.dropped_low_conf,
+                "avg_conf": (avg_conf * 1000.0).round() / 1000.0,
+                "q_score": (q.score * 1000.0).round() / 1000.0,
+                "q_reason": q.reason,
+                "multi_column": raw.multi_column,
+                "has_vertical": raw.has_vertical,
+                "is_math_code": is_math,
+                "would_ai": would_ai,
+                "raw_text": raw_text,
+                "final_text": final_text,
+            }));
+            eprintln!(
+                "GRAD {id:24} {ms:3}ms boxes={} kept={} drop={} conf={:.2} q={:.2} mc={} vt={} ai={}",
+                raw.total_boxes, raw.lines.len(), raw.dropped_low_conf, avg_conf, q.score, raw.multi_column, raw.has_vertical, would_ai
+            );
+        }
+        let out_name = std::env::var("COPYCAT_EVAL_OUT")
+            .unwrap_or_else(|_| "result_v5.json".to_string());
+        std::fs::write(
+            gdir.join(out_name),
+            serde_json::to_string_pretty(&serde_json::json!({"backend": backend_name(), "results": results})).unwrap(),
+        )
+        .unwrap();
+    }
+}

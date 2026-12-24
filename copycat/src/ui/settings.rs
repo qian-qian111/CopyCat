@@ -1,0 +1,195 @@
+//! 「设置」视图（主界面同一个 WebView2 窗口里的第二个页面）的数据与命令处理。
+//!
+//! 页面在 `assets/main.html` 的 `#settingsView`。这里不做窗口，只负责：
+//!   - 组装配置数据（配置 / 默认值 / 服务商预设）
+//!   - 保存配置
+//!   - 后台拉取模型列表 / 测试 AI 连接（完成后用 `MSG_AI_RESULT` 回传 UI 线程）
+
+use serde_json::{json, Value};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+use crate::core::config::{self, Config};
+use crate::ocr::ai;
+
+/// 后台 AI 操作的结果消息（发给主界面窗口，lParam = Box<String> 的 JSON）
+pub const MSG_AI_RESULT: u32 = WM_APP + 71;
+
+pub fn cfg_json(c: &Config) -> Value {
+    json!({
+        "hotkey_pick": c.hotkey_pick,
+        "hotkey_toggle": c.hotkey_toggle,
+        "engine": c.engine,
+        "uia_first": c.uia_first,
+        "upscale": ((c.upscale as f64) * 100.0).round() / 100.0,
+        "ai_base_url": c.ai_base_url,
+        "ai_model": c.ai_model,
+        "ai_api_key": c.ai_api_key,
+        "ai_fallback_score": ((c.ai_fallback_score as f64) * 100.0).round() / 100.0,
+        "show_toast": c.show_toast,
+        "merge_lines": c.merge_lines,
+        "strip_prefix": c.strip_prefix,
+        "strip_trailing_count": c.strip_trailing_count,
+        "dedupe": c.dedupe,
+        "history_limit": c.history_limit,
+        "autostart": c.autostart,
+        "save_capture": c.save_capture,
+        "preview_before_copy": c.preview_before_copy,
+        "post_mode": c.post_mode,
+        "theme": c.theme,
+    })
+}
+
+pub fn config_payload() -> String {
+    let c = config::current();
+    let d = Config::default();
+    let providers: Vec<Value> = ai::PROVIDERS
+        .iter()
+        .map(|(name, url, models)| json!({"name": name, "url": url, "models": models}))
+        .collect();
+    json!({
+        "config": cfg_json(&c),
+        "defaults": cfg_json(&d),
+        "providers": providers,
+    })
+    .to_string()
+}
+
+/// 把设置页面传来的 `cfg` 对象（已解包）合并进当前配置并保存，返回保存后的配置。
+pub fn save_from_cfg(g: &Value) -> Config {
+    let c = config::update(|c| {
+        let s = |key: &str| g.get(key).and_then(|x| x.as_str()).map(|s| s.trim().to_string());
+        if let Some(p) = s("hotkey_pick") {
+            if !p.is_empty() {
+                c.hotkey_pick = p;
+            }
+        }
+        if let Some(t) = s("hotkey_toggle") {
+            if !t.is_empty() {
+                c.hotkey_toggle = t;
+            }
+        }
+        c.engine = match g.get("engine").and_then(|x| x.as_str()) {
+            Some("win") => "win".to_string(),
+            _ => "paddle".to_string(),
+        };
+        if let Some(b) = g.get("uia_first").and_then(|x| x.as_bool()) {
+            c.uia_first = b;
+        }
+        if let Some(f) = g.get("upscale").and_then(|x| x.as_f64()) {
+            c.upscale = (f as f32).clamp(0.0, 5.0);
+        }
+        if let Some(u) = s("ai_base_url") {
+            c.ai_base_url = u;
+        }
+        if let Some(m) = s("ai_model") {
+            c.ai_model = m;
+        }
+        if let Some(k) = s("ai_api_key") {
+            c.ai_api_key = k;
+        }
+        if let Some(f) = g.get("ai_fallback_score").and_then(|x| x.as_f64()) {
+            c.ai_fallback_score = (f as f32).clamp(0.0, 1.0);
+        }
+        if let Some(b) = g.get("show_toast").and_then(|x| x.as_bool()) {
+            c.show_toast = b;
+        }
+        if let Some(b) = g.get("merge_lines").and_then(|x| x.as_bool()) {
+            c.merge_lines = b;
+        }
+        if let Some(b) = g.get("strip_prefix").and_then(|x| x.as_bool()) {
+            c.strip_prefix = b;
+        }
+        if let Some(b) = g.get("strip_trailing_count").and_then(|x| x.as_bool()) {
+            c.strip_trailing_count = b;
+        }
+        if let Some(b) = g.get("dedupe").and_then(|x| x.as_bool()) {
+            c.dedupe = b;
+        }
+        if let Some(n) = g.get("history_limit").and_then(|x| x.as_u64()) {
+            c.history_limit = (n as usize).clamp(1, 50);
+        }
+        if let Some(b) = g.get("autostart").and_then(|x| x.as_bool()) {
+            c.autostart = b;
+        }
+        if let Some(b) = g.get("save_capture").and_then(|x| x.as_bool()) {
+            c.save_capture = b;
+        }
+        if let Some(b) = g.get("preview_before_copy").and_then(|x| x.as_bool()) {
+            c.preview_before_copy = b;
+        }
+        if let Some(m) = s("post_mode") {
+            let m = m.to_ascii_lowercase();
+            if matches!(m.as_str(), "general" | "oj_code" | "math_matrix" | "all") {
+                c.post_mode = m;
+            }
+        }
+        if let Some(t) = s("theme") {
+            let t = t.to_ascii_lowercase();
+            if matches!(t.as_str(), "light" | "dark" | "system") {
+                c.theme = t;
+            }
+        }
+    });
+    let _ = crate::core::autostart::apply(c.autostart);
+    c
+}
+
+unsafe fn post_result(hwnd: HWND, payload: String) {
+    let boxed = Box::into_raw(Box::new(payload));
+    if PostMessageW(hwnd, MSG_AI_RESULT, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+        drop(Box::from_raw(boxed));
+    }
+}
+
+/// 后台线程拉取模型列表，完成后回传。
+pub fn fetch_models(hwnd: HWND, base_url: String, api_key: String) {
+    if base_url.is_empty() {
+        let payload = json!({"kind":"models","ok":false,"message":"请先填写接口地址"}).to_string();
+        unsafe { post_result(hwnd, payload) };
+        return;
+    }
+    let h_val = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let payload = match ai::list_models(&base_url, &api_key) {
+            Ok(list) => {
+                let pidx = ai::provider_index(&base_url);
+                let presets: Vec<String> = ai::PROVIDERS[pidx].2.iter().map(|s| s.to_string()).collect();
+                let merged = ai::merge_models(&presets, &list);
+                json!({
+                    "kind": "models",
+                    "ok": true,
+                    "models": merged,
+                    "message": format!("已拉取 {} 个模型（视觉模型已排在前面）", list.len()),
+                })
+                .to_string()
+            }
+            Err(e) => json!({
+                "kind": "models",
+                "ok": false,
+                "message": format!("拉取失败：{e}（可使用内置常用模型）"),
+            })
+            .to_string(),
+        };
+        unsafe { post_result(HWND(h_val as *mut _), payload) };
+    });
+}
+
+/// 后台线程测试 AI 连接，完成后回传。
+pub fn test_ai(hwnd: HWND, base_url: String, api_key: String, model: String) {
+    let h_val = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let payload = match ai::test_connection(&base_url, &api_key, &model) {
+            Ok(reply) => {
+                let r = if reply.is_empty() {
+                    "OK".to_string()
+                } else {
+                    reply.chars().take(60).collect::<String>()
+                };
+                json!({"kind":"test","ok":true,"message": format!("✓ 连接成功，模型返回：{r}")}).to_string()
+            }
+            Err(e) => json!({"kind":"test","ok":false,"message": format!("✕ 连接失败：{}", e.chars().take(160).collect::<String>())}).to_string(),
+        };
+        unsafe { post_result(HWND(h_val as *mut _), payload) };
+    });
+}

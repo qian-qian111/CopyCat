@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>CopyCat</title>
+<style>
+/*__CC_STYLE__*/
+</style>
+<script>
+  try {
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      document.documentElement.setAttribute('data-theme', 'dark');
+    }
+  } catch (e) {}
+</script>
+</head>
+<body>
+<div class="app">
+
+  <!-- ======================= 主视图（Win11 极简双栏工作台） ======================= -->
+  <div class="view" id="homeView">
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="tb-logo">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7V5a1 1 0 0 1 1-1h2"/><path d="M20 7V5a1 1 0 0 0-1-1h-2"/>
+            <path d="M4 17v2a1 1 0 0 0 1 1h2"/><path d="M20 17v2a1 1 0 0 1-1 1h-2"/>
+            <path d="M8 9h8M7 12h10M9 15h6"/>
+          </svg>
+        </div>
+        <span class="tb-name">CopyCat</span>
+        <span class="pill" id="pill"><span class="dot"></span><span id="pillText">加载中…</span></span>
+      </div>
+      <div class="tb-right">
+        <button class="tb-theme-btn theme-toggle" type="button" title="切换浅色 / 深色">
+          <svg class="ico sm icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="ico sm icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="theme-label">深色</span>
+        </button>
+        <div class="winbtns">
+          <button class="winbtn" data-act="minimize" title="最小化">
+            <svg class="ico xs" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+          <button class="winbtn close" data-act="close" title="关闭">
+            <svg class="ico xs" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <button class="btn primary" id="pickBtn" type="button">
+          <svg class="ico sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
+          <span>立即取字</span>
+        </button>
+        <div class="seg" id="modes">
+          <button type="button" class="mode" data-mode="local">本地</button>
+          <button type="button" class="mode" data-mode="hybrid">混合</button>
+          <button type="button" class="mode" data-mode="ai">纯 AI</button>
+        </div>
+        <div class="seg" id="homePostSeg">
+          <button type="button" data-post="general" title="最保守：仅规整全角数字/方括号">通用</button>
+          <button type="button" data-post="oj_code" title="代码与 OJ：修正符号、剔除连续行号">代码</button>
+          <button type="button" data-post="math_matrix" title="教材与 C 邻接矩阵">公式矩阵</button>
+          <button type="button" data-post="all" title="完整清洗">完整</button>
+        </div>
+      </div>
+      <div class="toolbar-right">
+        <button class="btn ghost" id="hybridToggleBtn" type="button" title="展开/收起混合参数与连取拼接">
+          <svg class="ico sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="18" r="2" fill="currentColor"/></svg>
+          <span>参数</span>
+          <span class="dot-badge" id="drawerDot" hidden></span>
+        </button>
+        <button class="btn ghost" id="logBtn" type="button">
+          <svg class="ico sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span>日志</span>
+        </button>
+        <button class="btn ghost" id="settingsBtn" type="button">
+          <svg class="ico sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>设置</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 可折叠参数抽屉：混合模式阈值/规则 + 连取拼接 -->
+    <div class="drawer" id="hybridDrawer" hidden>
+      <div class="drawer-grid" id="hybridCard">
+        <div class="drawer-item hybrid-only">
+          <div>
+            <div class="drawer-label">低质量时自动调用 AI</div>
+            <div class="drawer-desc">手写公式/模糊图低于阈值时交由视觉模型</div>
+          </div>
+          <div class="drawer-ctrl">
+            <input class="num" type="number" id="score" min="0" max="1" step="0.01" title="AI 触发质量阈值 (0~1)">
+            <label class="switch"><input type="checkbox" id="lowq"><span class="slider"></span></label>
+          </div>
+        </div>
+        <div class="drawer-item">
+          <div>
+            <div class="drawer-label">连取拼接模式 <span class="muted" id="concatInfo"></span></div>
+            <div class="drawer-desc">连续框选内容按顺序自动拼接进剪贴板</div>
+          </div>
+          <div class="drawer-ctrl">
+            <button class="btn small" id="concatClearBtn" type="button" hidden>清空</button>
+            <label class="switch"><input type="checkbox" id="concatSwitch"><span class="slider"></span></label>
+          </div>
+        </div>
+        <div class="drawer-item hybrid-only">
+          <div>
+            <div class="drawer-label">检测到公式 / 代码时增强</div>
+            <div class="drawer-desc">复杂数学/代码在混合模式下路由至 AI</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="math"><span class="slider"></span></label>
+        </div>
+        <div class="drawer-item hybrid-only">
+          <div>
+            <div class="drawer-label">结果可疑（乱码）时调用 AI</div>
+            <div class="drawer-desc">标点/数字比例异常或孤立符号过多</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="susp"><span class="slider"></span></label>
+        </div>
+      </div>
+    </div>
+
+    <main class="workbench">
+      <!-- 左侧：识别历史列表 -->
+      <aside class="pane-left">
+        <div class="search-wrap">
+          <svg class="ico xs search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          <input type="text" class="search" id="histSearch" placeholder="搜索历史记录…">
+        </div>
+        <div class="hist-list" id="histList"></div>
+        <div class="pane-left-foot">
+          <span class="hist-foot-meta" id="histMeta"></span>
+          <div class="hist-foot-btns">
+            <button class="btn small icon-only" id="importHistBtn" type="button" title="导入历史 JSON">
+              <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            </button>
+            <button class="btn small icon-only" id="exportHistBtn" type="button" title="导出历史 JSON">
+              <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </button>
+            <button class="btn small icon-only" id="clearBtn" type="button" title="清空历史">
+              <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+            </button>
+            <input type="file" id="importFile" accept=".json,application/json" hidden>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 右侧：预览编辑与翻译 -->
+      <section class="pane-right">
+        <div class="preview-head">
+          <div class="preview-title">
+            <span>预览与编辑</span>
+            <span class="muted" id="previewMeta"></span>
+          </div>
+          <div class="prev-actions">
+            <button class="btn small" id="transZhBtn" type="button" disabled>
+              <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8l6 6"/><path d="M4 14l6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="M22 22l-5-10-5 10"/><path d="M14 18h6"/></svg>
+              <span>译中文</span>
+            </button>
+            <button class="btn small" id="transEnBtn" type="button" disabled>译英文</button>
+            <button class="btn small primary" id="copyBtn" type="button" disabled>
+              <svg class="ico xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span>复制选中</span>
+            </button>
+          </div>
+        </div>
+        <div class="preview-banner" id="previewBanner" hidden>已启用「复制前预览」：可直接修改下方识别结果，按 Ctrl+Enter 或点「复制选中」写入剪贴板。</div>
+        <textarea class="preview" id="preview" placeholder="从左侧选中一条识别记录，或按 Alt + 右键拖框取字…" spellcheck="false"></textarea>
+        <div class="trans-box" id="transBox" hidden>
+          <div class="trans-head">
+            <span class="trans-title" id="transTitle">译文</span>
+            <div class="prev-actions">
+              <span class="muted" id="transMeta"></span>
+              <button class="btn small" id="copyTransBtn" type="button">复制译文</button>
+            </div>
+          </div>
+          <div class="trans-text" id="transText"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span><kbd>Alt</kbd> + 右键拖框 · <kbd>Shift</kbd> 强制高精度 · <kbd>Ctrl+Enter</kbd> 复制</span>
+      <span id="footTip"></span>
+    </footer>
+  </div>
+
+  <!-- ======================= 设置视图 ======================= -->
+  <div class="view" id="settingsView" hidden>
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="tb-logo">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7V5a1 1 0 0 1 1-1h2"/><path d="M20 7V5a1 1 0 0 0-1-1h-2"/>
+            <path d="M4 17v2a1 1 0 0 0 1 1h2"/><path d="M20 17v2a1 1 0 0 1-1 1h-2"/>
+            <path d="M8 9h8M7 12h10M9 15h6"/>
+          </svg>
+        </div>
+        <span class="tb-name">CopyCat</span>
+        <span class="tb-backend">· 设置</span>
+      </div>
+      <div class="tb-right">
+        <button class="tb-theme-btn theme-toggle" type="button" title="切换浅色 / 深色">
+          <svg class="ico sm icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="ico sm icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="theme-label">深色</span>
+        </button>
+        <div class="winbtns">
+          <button class="winbtn" data-act="minimize" title="最小化">
+            <svg class="ico xs" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+          <button class="winbtn close" data-act="close" title="关闭">
+            <svg class="ico xs" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div class="scroll">
+      <div class="wrap">
+        <section class="card">
+          <div class="card-head"><h2>外观与基础设置</h2><span class="muted">主题、热键、引擎与识别策略</span></div>
+          <div class="grid2" style="margin-bottom:8px">
+            <div class="field">
+              <label>界面外观</label>
+              <div class="seg" id="themeSeg">
+                <button type="button" data-theme="system">跟随系统</button>
+                <button type="button" data-theme="light">浅色</button>
+                <button type="button" data-theme="dark">深色</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>本地 OCR 引擎</label>
+              <div class="seg" id="engineSeg">
+                <button type="button" data-engine="paddle">PP-OCR（更准）</button>
+                <button type="button" data-engine="win">WinOCR（更快）</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>取字热键 <span class="hint">（如 Alt+Q）</span></label>
+              <input type="text" id="hotkey_pick" placeholder="Alt+Q">
+            </div>
+            <div class="field">
+              <label>暂停 / 恢复热键</label>
+              <input type="text" id="hotkey_toggle" placeholder="Alt+W">
+            </div>
+            <div class="field">
+              <label>后处理场景</label>
+              <select id="post_mode">
+                <option value="general">通用（保守，默认）</option>
+                <option value="oj_code">OJ / 代码（修符号、去行号）</option>
+                <option value="math_matrix">教材 / C 矩阵（重建数组）</option>
+                <option value="all">完整清洗（旧行为）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>识别前放大倍数 <span class="hint">（0 = 自动）</span></label>
+              <input type="number" id="upscale" step="0.1" min="0" max="5" style="width:110px">
+            </div>
+          </div>
+          <div class="row" style="border-top:1px solid var(--border)">
+            <div>
+              <div class="row-title">优先用界面文本（UI Automation）</div>
+              <div class="row-desc">网页 / 软件界面直接读原文，零误差；拿不到再回退 OCR。按住 Shift 可临时跳过。</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="uia_first"><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <div>
+              <div class="row-title">开机自启</div>
+              <div class="row-desc">登录 Windows 后自动在右下角托盘运行（无需管理员权限）</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="autostart"><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <div>
+              <div class="row-title">保存上次框选截图（排查用）</div>
+              <div class="row-desc">将截图存为 last_capture.bmp（默认关闭；关闭后自动删掉旧文件）</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="save_capture"><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <div>
+              <div class="row-title">复制前预览与编辑</div>
+              <div class="row-desc">识别完成后先在预览框确认修改，再写入剪贴板（默认关闭）</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="preview_before_copy"><span class="slider"></span></label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>视觉 AI 接口</h2><span class="muted">可选 · 留空 API Key 则不启用、不联网</span></div>
+          <div class="grid2" style="margin-bottom:10px">
+            <div class="field">
+              <label>服务商</label>
+              <select id="provider"></select>
+            </div>
+            <div class="field">
+              <label>触发阈值 <span class="hint">（0~1，低于此值调 AI）</span></label>
+              <input type="number" id="ai_fallback_score" step="0.01" min="0" max="1" style="width:110px">
+            </div>
+            <div class="field">
+              <label>接口地址</label>
+              <input type="text" id="ai_base_url" placeholder="https://open.bigmodel.cn/api/paas/v4">
+            </div>
+            <div class="field">
+              <label>API Key</label>
+              <div class="row-inline">
+                <input class="grow" type="password" id="ai_api_key" placeholder="留空则不启用 AI">
+                <button class="btn small" id="toggleKey" type="button">显示</button>
+              </div>
+            </div>
+            <div class="field" style="grid-column: 1 / -1">
+              <label>模型</label>
+              <div class="row-inline">
+                <input class="grow" type="text" id="ai_model" list="modelList" placeholder="glm-4v-flash">
+                <datalist id="modelList"></datalist>
+                <button class="btn small" id="fetchBtn" type="button">拉取模型</button>
+                <button class="btn small" id="testBtn" type="button">测试连接</button>
+              </div>
+            </div>
+          </div>
+          <div class="status" id="aiStatus">先填好接口地址和 API Key，点「拉取模型」后再「测试连接」。</div>
+          <div class="hint" style="margin-top:4px">兼容 OpenAI 格式接口：智谱 / 通义千问 / OpenAI / Ollama 本地等。</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>文本清洗与历史</h2><span class="muted">代码行与数学公式前缀/尾数已受保护</span></div>
+          <div class="switch-grid">
+            <div class="row"><div><div class="row-title">复制成功后弹出提示</div></div><label class="switch"><input type="checkbox" id="show_toast"><span class="slider"></span></label></div>
+            <div class="row"><div><div class="row-title">去掉行尾点赞数</div><div class="row-desc">如 “1.2万”、“888赞”</div></div><label class="switch"><input type="checkbox" id="strip_trailing_count"><span class="slider"></span></label></div>
+            <div class="row"><div><div class="row-title">把折行的长句拼回一句</div></div><label class="switch"><input type="checkbox" id="merge_lines"><span class="slider"></span></label></div>
+            <div class="row"><div><div class="row-title">相邻重复行去重</div></div><label class="switch"><input type="checkbox" id="dedupe"><span class="slider"></span></label></div>
+            <div class="row"><div><div class="row-title">去掉「昵称：」前缀</div></div><label class="switch"><input type="checkbox" id="strip_prefix"><span class="slider"></span></label></div>
+            <div class="row"><div><div class="row-title">历史保留条数</div><div class="row-desc">1 ~ 50</div></div><input type="number" id="history_limit" min="1" max="50" style="width:84px"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <footer class="sfoot">
+      <div class="foot-info">配置保存于 config.txt（API Key 经 DPAPI 加密），点「保存并应用」立即生效</div>
+      <div class="foot-btns">
+        <button class="btn ghost" id="defaultsBtn" type="button">恢复默认</button>
+        <button class="btn" id="cancelBtn" type="button">取消</button>
+        <button class="btn primary" id="saveBtn" type="button">保存并应用</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ======================= 运行日志视图 ======================= -->
+  <div class="view" id="logView" hidden>
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="tb-logo">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7V5a1 1 0 0 1 1-1h2"/><path d="M20 7V5a1 1 0 0 0-1-1h-2"/>
+            <path d="M4 17v2a1 1 0 0 0 1 1h2"/><path d="M20 17v2a1 1 0 0 1-1 1h-2"/>
+            <path d="M8 9h8M7 12h10M9 15h6"/>
+          </svg>
+        </div>
+        <span class="tb-name">CopyCat</span>
+        <span class="tb-backend">· 运行日志</span>
+        <span class="badge" id="logMeta">—</span>
+      </div>
+      <div class="tb-right">
+        <button class="tb-theme-btn theme-toggle" type="button" title="切换浅色 / 深色">
+          <svg class="ico sm icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg class="ico sm icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <span class="theme-label">深色</span>
+        </button>
+        <div class="winbtns">
+          <button class="winbtn" data-act="minimize" title="最小化">
+            <svg class="ico xs" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+          <button class="winbtn close" data-act="close" title="关闭">
+            <svg class="ico xs" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+    <div class="log-wrap">
+      <section class="log-card">
+        <div class="log-bar">
+          <h2>copycat.log</h2>
+          <div class="log-actions">
+            <button class="btn small" id="logRefreshBtn" type="button">刷新</button>
+            <button class="btn small" id="logCopyBtn" type="button">复制日志</button>
+            <button class="btn small" id="logClearBtn" type="button">清空日志</button>
+            <button class="btn small" id="diagBtn" type="button">导出诊断包</button>
+            <button class="btn small" id="logFolderBtn" type="button">打开文件夹</button>
+            <button class="btn small primary" id="logBackBtn" type="button">返回</button>
+          </div>
+        </div>
+        <div class="logbox" id="logBox">加载中…</div>
+        <div class="hint" id="logPath" style="margin-top:7px"></div>
+        <div class="hint" id="diagMsg" style="margin-top:3px"></div>
+      </section>
+    </div>
+  </div>
+
+</div>
+
+<script>
+/*__CC_SCRIPT__*/
+</script>
+</body>
+</html>

@@ -1,0 +1,32 @@
+# Rust
+/target/
+**/*.rs.bak
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# OCR 模型（15 MB，不进仓库，见 README 下载说明）
+engine/models/*.onnx
+engine/models/ppocr_keys_v1.txt
+
+# 运行时产物
+*.log
+last_capture.bmp
+
+# 打包产物
+/dist/*.exe
+/dist/*.bmp
+/dist/*.log
+
+# IDE
+.vscode/
+.idea/
+
+# Runtime DLLs
+runtime/*.dll
+models/*.onnx
+models/*.txt
+
