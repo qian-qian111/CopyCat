@@ -29,7 +29,7 @@
 
 前往 [Releases](https://github.com/qian-qian111/CopyCat/releases) 下载（**无需 Python 环境**，系统需具备 Edge WebView2 运行时，Windows 11 已自带）：
 
-- **`CopyCat-便携版.exe`**（约 **29.1 MB**，解压后约 49 MB）
+- **`CopyCat-Porttable.exe`**（约 **29.1 MB**，解压后约 49 MB）
   - 双击即用，首次启动校验 SHA-256 后释放至 `%LOCALAPPDATA%\CopyCat\app\`。
   - **真便携模式**：在 EXE 同级放置空文件 `portable.flag` 或传 `--portable`，运行环境、配置、历史与 WebView2 缓存均集中在同级 `CopyCat-data\` 中。
   - 卸载：`CopyCat-便携版.exe --uninstall`。
