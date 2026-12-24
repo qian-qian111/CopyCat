@@ -18,7 +18,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_TextPatternId, UIA_ValuePatternId,
+    IUIAutomationValuePattern, UIA_HyperlinkControlTypeId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowRect, WindowFromPoint, GA_ROOT};
 
@@ -26,8 +27,10 @@ use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowRect, Window
 const MAX_NODES: usize = 3000;
 /// 最大递归深度
 const MAX_DEPTH: usize = 48;
-/// 元素至少有多少比例落在选区内才取它的文字
+/// 容器/普通元素至少有多少比例落在选区内才取它的文字
 const MIN_INSIDE_RATIO: f32 = 0.55;
+/// 叶子文本/超链接节点放宽阈值，避免选区边缘轻微切到长行时只留前面短加粗词（如仅剩 `提示`）
+const MIN_INSIDE_RATIO_TEXT: f32 = 0.45;
 
 thread_local! {
     static COM_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -255,9 +258,18 @@ unsafe fn visit(elem: &IUIAutomationElement, depth: usize, ctx: &mut Ctx) {
 
         let area = ((r.right - r.left) as f32) * ((r.bottom - r.top) as f32);
         let ratio = ctx.sel.inter_area(&r) / area.max(1.0);
+        let ctrl = elem.CurrentControlType().ok();
+        let is_text_leaf = ctrl == Some(UIA_TextControlTypeId)
+            || ctrl == Some(UIA_HyperlinkControlTypeId);
+        let min_ratio = if is_text_leaf {
+            MIN_INSIDE_RATIO_TEXT
+        } else {
+            MIN_INSIDE_RATIO
+        };
 
-        if ratio >= MIN_INSIDE_RATIO {
-            if let Some((text, complete)) = elem_text(elem, ratio) {
+        if ratio >= min_ratio {
+            let has_children = ctx.walker.GetFirstChildElement(elem).is_ok();
+            if let Some((text, complete)) = elem_text(elem, ratio, ctrl, has_children) {
                 ctx.pieces.push(Piece {
                     left: r.left,
                     top: r.top,
@@ -277,20 +289,31 @@ unsafe fn visit(elem: &IUIAutomationElement, depth: usize, ctx: &mut Ctx) {
 }
 
 /// 取一个元素的文本。返回 (文本, 是否已完整覆盖该元素)。
-/// 优先级：ValuePattern（输入框）→ TextPattern 多行文本（仅当控件几乎全在选区内）→ Name。
-unsafe fn elem_text(elem: &IUIAutomationElement, inside_ratio: f32) -> Option<(String, bool)> {
-    // 1) 输入框的当前值
-    if let Ok(vp) = elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-        if let Ok(v) = vp.CurrentValue() {
-            let s = bstr_string(&v);
-            if !s.trim().is_empty() {
-                return Some((s.trim().to_string(), true));
+/// 优先级：ValuePattern（输入框，**跳过超链接**避免吐出 `href` URL）→ TextPattern 多行文本 → Name（跳过有子节点的列表容器避免拍扁）。
+unsafe fn elem_text(
+    elem: &IUIAutomationElement,
+    inside_ratio: f32,
+    ctrl: Option<windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID>,
+    has_children: bool,
+) -> Option<(String, bool)> {
+    let is_hyperlink = ctrl == Some(UIA_HyperlinkControlTypeId);
+    let is_list_container = has_children
+        && (ctrl == Some(UIA_ListControlTypeId) || ctrl == Some(UIA_ListItemControlTypeId));
+
+    // 1) 输入框的当前值（Edge/Chromium 的 <a> 超链接也实现了 ValuePattern 并返回 href URL，必须跳过）
+    if !is_hyperlink {
+        if let Ok(vp) = elem.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+            if let Ok(v) = vp.CurrentValue() {
+                let s = bstr_string(&v);
+                if !s.trim().is_empty() {
+                    return Some((s.trim().to_string(), true));
+                }
             }
         }
     }
     // 2) 文本模式（Chromium 文本块 / 文档查看器）：
     //    仅在控件几乎完全落在选区内（>= 0.90）时才整段读取，且限制长度避免超大文档卡顿。
-    if inside_ratio >= 0.90 {
+    if !is_list_container && inside_ratio >= 0.90 {
         if let Ok(tp) = elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
             if let Ok(range) = tp.DocumentRange() {
                 if let Ok(t) = range.GetText(4096) {
@@ -303,15 +326,40 @@ unsafe fn elem_text(elem: &IUIAutomationElement, inside_ratio: f32) -> Option<(S
             }
         }
     }
-    // 3) 元素名称（按钮、标签、文本框、浏览器文本节点都有）
-    if let Ok(name) = elem.CurrentName() {
-        let s = bstr_string(&name);
-        let t = s.trim();
-        if !t.is_empty() {
-            return Some((t.to_string(), false));
+    // 3) 元素名称（有子节点的 List / ListItem 容器跳过 Name，交给子树逐条提取以保留换行）
+    if !is_list_container {
+        if let Ok(name) = elem.CurrentName() {
+            let s = bstr_string(&name);
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some((t.to_string(), false));
+            }
         }
     }
     None
+}
+
+/// 若浏览器 UIA 将嵌套列表子项拍扁进同一行（如 `标题◦ 第一项◦ 第二项`），在子项圆点前补回换行。
+fn split_inline_bullets(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in line.chars() {
+        if matches!(ch, '◦' | '▪') && !cur.trim().is_empty() {
+            let seg = cur.trim_end().to_string();
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+            cur.clear();
+            cur.push(ch);
+            continue;
+        }
+        cur.push(ch);
+    }
+    let tail = cur.trim_end().to_string();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 fn bstr_string(b: &BSTR) -> String {
@@ -440,7 +488,7 @@ fn build_text(pieces: &mut Vec<Piece>) -> String {
         }
         let line = line.trim();
         if !line.is_empty() {
-            out.push(line.to_string());
+            out.extend(split_inline_bullets(line));
         }
     }
     out.join("\n")
@@ -471,5 +519,20 @@ mod tests {
         ];
         let text = build_text(&mut pieces);
         assert_eq!(text, "进行中 Rust 会话 归档会话");
+    }
+
+    #[test]
+    fn splits_flattened_nested_bullets() {
+        let mut pieces = vec![Piece {
+            left: 0,
+            top: 0,
+            right: 500,
+            bottom: 30,
+            text: "CopyCat-Portable.exe（约 29.1 MB）◦ 双击即用。◦ 卸载：--uninstall。".into(),
+        }];
+        assert_eq!(
+            build_text(&mut pieces),
+            "CopyCat-Portable.exe（约 29.1 MB）\n◦ 双击即用。\n◦ 卸载：--uninstall。"
+        );
     }
 }
