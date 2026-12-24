@@ -18,8 +18,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomationElement, IUIAutomationTextPattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, UIA_HyperlinkControlTypeId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+    IUIAutomationValuePattern, UIA_HyperlinkControlTypeId, UIA_TextControlTypeId,
+    UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowRect, WindowFromPoint, GA_ROOT};
 
@@ -74,6 +74,8 @@ struct Piece {
     right: i32,
     bottom: i32,
     text: String,
+    /// true 表示 UIA 叶子文本节点（如 `Text` / `Hyperlink`），避免多行换行文本外接框包住同行短 `<strong>` 时被误删
+    is_text_leaf: bool,
 }
 
 impl Piece {
@@ -268,14 +270,14 @@ unsafe fn visit(elem: &IUIAutomationElement, depth: usize, ctx: &mut Ctx) {
         };
 
         if ratio >= min_ratio {
-            let has_children = ctx.walker.GetFirstChildElement(elem).is_ok();
-            if let Some((text, complete)) = elem_text(elem, ratio, ctrl, has_children) {
+            if let Some((text, complete)) = elem_text(elem, ratio, ctrl) {
                 ctx.pieces.push(Piece {
                     left: r.left,
                     top: r.top,
                     right: r.right,
                     bottom: r.bottom,
                     text,
+                    is_text_leaf,
                 });
                 if complete {
                     // 已经拿到整个元素的完整文本（多行 TextPattern / 输入框值），不用再往下走
@@ -289,16 +291,13 @@ unsafe fn visit(elem: &IUIAutomationElement, depth: usize, ctx: &mut Ctx) {
 }
 
 /// 取一个元素的文本。返回 (文本, 是否已完整覆盖该元素)。
-/// 优先级：ValuePattern（输入框，**跳过超链接**避免吐出 `href` URL）→ TextPattern 多行文本 → Name（跳过有子节点的列表容器避免拍扁）。
+/// 优先级：ValuePattern（输入框，**跳过超链接**避免吐出 `href` URL）→ TextPattern 多行文本 → Name（保留 `ListItem.Name`，配合 `split_inline_bullets` 还原换行）。
 unsafe fn elem_text(
     elem: &IUIAutomationElement,
     inside_ratio: f32,
     ctrl: Option<windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID>,
-    has_children: bool,
 ) -> Option<(String, bool)> {
     let is_hyperlink = ctrl == Some(UIA_HyperlinkControlTypeId);
-    let is_list_container = has_children
-        && (ctrl == Some(UIA_ListControlTypeId) || ctrl == Some(UIA_ListItemControlTypeId));
 
     // 1) 输入框的当前值（Edge/Chromium 的 <a> 超链接也实现了 ValuePattern 并返回 href URL，必须跳过）
     if !is_hyperlink {
@@ -313,7 +312,7 @@ unsafe fn elem_text(
     }
     // 2) 文本模式（Chromium 文本块 / 文档查看器）：
     //    仅在控件几乎完全落在选区内（>= 0.90）时才整段读取，且限制长度避免超大文档卡顿。
-    if !is_list_container && inside_ratio >= 0.90 {
+    if inside_ratio >= 0.90 {
         if let Ok(tp) = elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
             if let Ok(range) = tp.DocumentRange() {
                 if let Ok(t) = range.GetText(4096) {
@@ -326,17 +325,20 @@ unsafe fn elem_text(
             }
         }
     }
-    // 3) 元素名称（有子节点的 List / ListItem 容器跳过 Name，交给子树逐条提取以保留换行）
-    if !is_list_container {
-        if let Ok(name) = elem.CurrentName() {
-            let s = bstr_string(&name);
-            let t = s.trim();
-            if !t.is_empty() {
-                return Some((t.to_string(), false));
-            }
+    // 3) 元素名称（过滤 GitHub/文档标题旁的 `Permalink: ...` 锚点图标链接；保留 ListItem.Name 防止普通文字丢失）
+    if let Ok(name) = elem.CurrentName() {
+        let s = bstr_string(&name);
+        let t = s.trim();
+        if !t.is_empty() && !(is_hyperlink && is_anchor_label(t)) {
+            return Some((t.to_string(), false));
         }
     }
     None
+}
+
+fn is_anchor_label(t: &str) -> bool {
+    let low = t.to_ascii_lowercase();
+    low.starts_with("permalink:") || low.starts_with("link to ")
 }
 
 /// 若浏览器 UIA 将嵌套列表子项拍扁进同一行（如 `标题◦ 第一项◦ 第二项`），在子项圆点前补回换行。
@@ -400,11 +402,14 @@ fn build_text(pieces: &mut Vec<Piece>) -> String {
         }
     }
 
-    // 第 2 步：去掉"容器标签"（用布尔标记 + 预计算 norm，零全量 clone）
+    // 第 2 步：去掉"容器标签"（跳过 Text 叶子节点，避免 2 行折行文本外接框包住同行短 `<strong>` 时被误删）
     let m = kept.len();
     let mut drop_mask = vec![false; m];
     for i in 0..m {
         let p = &kept[i];
+        if p.is_text_leaf {
+            continue;
+        }
         let pn = &kept_norms[i];
         for j in 0..m {
             if i == j {
@@ -419,7 +424,7 @@ fn build_text(pieces: &mut Vec<Piece>) -> String {
     }
     let alive: Vec<usize> = (0..m).filter(|&i| !drop_mask[i]).collect();
 
-    // 第 3 步：去掉嵌套在另一个文本块内部的块
+    // 第 3 步：去掉嵌套在另一个容器文本块内部的块（两个都是 Text 叶子时保留，防止折行重叠吞掉 `提示`）
     let mut nested_drop = vec![false; m];
     for &i in &alive {
         let p = &kept[i];
@@ -429,6 +434,9 @@ fn build_text(pieces: &mut Vec<Piece>) -> String {
                 continue;
             }
             let q = &kept[j];
+            if p.is_text_leaf && q.is_text_leaf {
+                continue;
+            }
             if q.contains_rect(p) && q.overlap_ratio(p) > 0.8 && &kept_norms[j] != pn {
                 nested_drop[i] = true;
                 break;
@@ -441,9 +449,10 @@ fn build_text(pieces: &mut Vec<Piece>) -> String {
         .map(|i| kept[i].clone())
         .collect();
 
-    // 按行聚类：垂直中心距离 <= 0.5 * 较小高度 视为同一行
+    // 按行聚类：垂直中心距离 <= 0.5 * 较小高度，或首行 top 对齐（兼容同行短加粗词 + 多行折行正文）
     struct Row {
         cy: f32,
+        top: i32,
         h: f32,
         parts: Vec<Piece>,
     }
@@ -453,8 +462,11 @@ fn build_text(pieces: &mut Vec<Piece>) -> String {
         let ph = (p.bottom - p.top).max(1) as f32;
         let mut placed = false;
         for row in rows.iter_mut() {
-            if (cy - row.cy).abs() <= 0.5 * ph.min(row.h) {
+            let cy_match = (cy - row.cy).abs() <= 0.5 * ph.min(row.h);
+            let same_top_wrap = p.is_text_leaf && (p.top - row.top).abs() <= 4;
+            if cy_match || same_top_wrap {
                 row.cy = (row.cy * row.parts.len() as f32 + cy) / (row.parts.len() as f32 + 1.0);
+                row.top = row.top.min(p.top);
                 row.h = row.h.min(ph);
                 row.parts.push(p.clone());
                 placed = true;
@@ -462,14 +474,15 @@ fn build_text(pieces: &mut Vec<Piece>) -> String {
             }
         }
         if !placed {
-            rows.push(Row { cy, h: ph, parts: vec![p] });
+            rows.push(Row { cy, top: p.top, h: ph, parts: vec![p] });
         }
     }
     rows.sort_by(|a, b| a.cy.partial_cmp(&b.cy).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut out: Vec<String> = Vec::new();
     for mut row in rows {
-        row.parts.sort_by_key(|p| p.left);
+        // 同 left 时让高度较小的短前缀（如 `提示`）排在折行正文（如 `：安装包...`）前面
+        row.parts.sort_by_key(|p| (p.left, p.bottom));
         let mut line = String::new();
         let mut prev_right: Option<i32> = None;
         for p in &row.parts {
@@ -501,11 +514,11 @@ mod tests {
     #[test]
     fn dedupe_and_rows() {
         let mut pieces = vec![
-            Piece { left: 0, top: 0, right: 400, bottom: 40, text: "基础设置".into() },
-            Piece { left: 0, top: 60, right: 100, bottom: 90, text: "取字热键".into() },
-            Piece { left: 150, top: 60, right: 300, bottom: 90, text: "Alt+Q".into() },
+            Piece { left: 0, top: 0, right: 400, bottom: 40, text: "基础设置".into(), is_text_leaf: false },
+            Piece { left: 0, top: 60, right: 100, bottom: 90, text: "取字热键".into(), is_text_leaf: true },
+            Piece { left: 150, top: 60, right: 300, bottom: 90, text: "Alt+Q".into(), is_text_leaf: true },
             // 与第一个完全相同且重叠 -> 应被去重
-            Piece { left: 0, top: 0, right: 400, bottom: 40, text: "基础设置".into() },
+            Piece { left: 0, top: 0, right: 400, bottom: 40, text: "基础设置".into(), is_text_leaf: false },
         ];
         let text = build_text(&mut pieces);
         assert_eq!(text, "基础设置\n取字热键 Alt+Q");
@@ -514,8 +527,8 @@ mod tests {
     #[test]
     fn child_substring_dedupe() {
         let mut pieces = vec![
-            Piece { left: 0, top: 0, right: 400, bottom: 40, text: "进行中 Rust 会话 归档会话".into() },
-            Piece { left: 300, top: 0, right: 380, bottom: 40, text: "归档会话".into() },
+            Piece { left: 0, top: 0, right: 400, bottom: 40, text: "进行中 Rust 会话 归档会话".into(), is_text_leaf: false },
+            Piece { left: 300, top: 0, right: 380, bottom: 40, text: "归档会话".into(), is_text_leaf: true },
         ];
         let text = build_text(&mut pieces);
         assert_eq!(text, "进行中 Rust 会话 归档会话");
@@ -529,10 +542,36 @@ mod tests {
             right: 500,
             bottom: 30,
             text: "CopyCat-Portable.exe（约 29.1 MB）◦ 双击即用。◦ 卸载：--uninstall。".into(),
+            is_text_leaf: false,
         }];
         assert_eq!(
             build_text(&mut pieces),
             "CopyCat-Portable.exe（约 29.1 MB）\n◦ 双击即用。\n◦ 卸载：--uninstall。"
         );
+    }
+
+    #[test]
+    fn keeps_wrapped_text_beside_short_bold_prefix_and_skips_permalink() {
+        let mut pieces = vec![
+            Piece {
+                left: 576,
+                top: 1017,
+                right: 617,
+                bottom: 1046,
+                text: "提示".into(),
+                is_text_leaf: true,
+            },
+            Piece {
+                left: 576,
+                top: 1017,
+                right: 1570,
+                bottom: 1076,
+                text: "：安装包目前未购置代码签名证书。".into(),
+                is_text_leaf: true,
+            },
+        ];
+        assert_eq!(build_text(&mut pieces), "提示：安装包目前未购置代码签名证书。");
+        assert!(is_anchor_label("Permalink: 下载与使用"));
+        assert!(!is_anchor_label("Releases"));
     }
 }
