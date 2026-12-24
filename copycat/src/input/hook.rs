@@ -17,48 +17,48 @@
 //!
 //! 三路都是只写状态，真正的状态机在独立工作线程里跑。
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, WH_MOUSE_LL,
-    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    CallNextHookEx, GetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 const VK_RBUTTON: i32 = 0x02;
 const VK_MENU: i32 = 0x12;
-const VK_LMENU: i32 = 0xA2;
-const VK_RMENU: i32 = 0xA3;
+const VK_LMENU: i32 = 0xA4;
+const VK_RMENU: i32 = 0xA5;
 const VK_ESCAPE: i32 = 0x1B;
 
 pub static THRESHOLD: AtomicI32 = AtomicI32::new(8);
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
-/// 拖动结束松开右键时是否吞掉 WM_RBUTTONUP 以阻止弹出右键菜单
+/// 拖动结束松开右键时是否成对吞掉 Alt+右键（DOWN 与 UP 必须对称，绝不能只吞 UP）
 pub static SUPPRESS_MENU: AtomicBool = AtomicBool::new(true);
 
 /// 钩子是否收到过事件且当前仍存活
 pub static HOOK_LIVE: AtomicBool = AtomicBool::new(false);
 /// 钩子累计收到的事件数（用于检测 Windows 超时静默摘钩子）
 static HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
-/// 正在 Alt+右键拖动（仅进入 STATE=2 后置 true；用于 hook_proc 吞掉本次松开右键的菜单）
-static DRAG_ACTIVE_FOR_HOOK: AtomicBool = AtomicBool::new(false);
+/// 键盘低级钩子同步维护的 Alt 状态（避免钩子回调里调 GetAsyncKeyState）
+static HOOK_ALT: AtomicBool = AtomicBool::new(false);
+static KBD_HOOK_LIVE: AtomicBool = AtomicBool::new(false);
+/// 仅当 WM_RBUTTONDOWN 被我们成对吞掉后置 true；确保 WM_RBUTTONUP 与之 100% 对称吞掉。
+/// 旧版在 `CallNextHookEx` 放行了 `WM_RBUTTONDOWN` 后又单独吞掉 `WM_RBUTTONUP`，
+/// 会让 Edge/Chromium 认为右键永久处于按下状态而导致鼠标交互失灵！
+static SWALLOWED_R_DOWN: AtomicBool = AtomicBool::new(false);
 
 /// 钩子失活检测状态（仅工作线程访问）
 static LAST_RAW_SEEN: AtomicI32 = AtomicI32::new(0);
 static LAST_HOOK_SEEN: AtomicU64 = AtomicU64::new(0);
 static STALE_RAW_STREAK: AtomicU32 = AtomicU32::new(0);
+static ALT_RELEASE_STREAK: AtomicU32 = AtomicU32::new(0);
 
 // ---- 钩子回调写入的原始状态（回调里只碰这几个原子变量）----
-/// 右键是否按下
 static HOOK_R: AtomicBool = AtomicBool::new(false);
-/// Alt 是否按下（钩子里用 lParam 判断不了 Alt，只能靠 GetAsyncKeyState，
-/// 但为了不卡，改成由工作线程每 15ms 更新一次，钩子只读这个值）
-/// 鼠标移动计数，工作线程靠它判断有没有新事件
-/// 右键按下的坐标
 static HOOK_X: AtomicI32 = AtomicI32::new(0);
 static HOOK_Y: AtomicI32 = AtomicI32::new(0);
-/// 右键抬起标记
-/// 右键按下标记
 
 // ---- 状态机 ----
 static STATE: AtomicU32 = AtomicU32::new(0); // 0=空闲 1=按下 2=拖动中
@@ -69,6 +69,9 @@ static RES_Y: AtomicI32 = AtomicI32::new(0);
 static RES_W: AtomicI32 = AtomicI32::new(0);
 static RES_H: AtomicI32 = AtomicI32::new(0);
 static PENDING: AtomicU32 = AtomicU32::new(0);
+
+static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static KBD_HOOK: AtomicIsize = AtomicIsize::new(0);
 
 #[inline]
 pub fn cursor_pos() -> (i32, i32) {
@@ -90,6 +93,33 @@ fn alt_down_now() -> bool {
 }
 
 #[inline]
+fn is_alt_vk(vk: u32) -> bool {
+    vk == VK_MENU as u32 || vk == VK_LMENU as u32 || vk == VK_RMENU as u32
+}
+
+/// 纯函数：判断当前 WM_RBUTTONDOWN / WM_RBUTTONUP 是否应被吞掉，保证 DOWN/UP 严格成对。
+#[inline]
+fn should_swallow_rbutton(
+    is_down: bool,
+    enabled: bool,
+    suppress_menu: bool,
+    alt_held: bool,
+    swallowed_r_down: &AtomicBool,
+) -> bool {
+    if is_down {
+        if enabled && suppress_menu && alt_held {
+            swallowed_r_down.store(true, Ordering::Relaxed);
+            true
+        } else {
+            swallowed_r_down.store(false, Ordering::Relaxed);
+            false
+        }
+    } else {
+        swallowed_r_down.swap(false, Ordering::Relaxed)
+    }
+}
+
+#[inline]
 fn norm(sx: i32, sy: i32, cx: i32, cy: i32) -> (i32, i32, i32, i32) {
     (sx.min(cx), sy.min(cy), (sx - cx).abs(), (sy - cy).abs())
 }
@@ -103,16 +133,26 @@ fn set_result(x: i32, y: i32, w: i32, h: i32) {
 }
 
 // ---------------------------------------------------------------------------
-// 低级钩子
+// 低级钩子（回调里只读写原子变量，微秒级返回，严禁 IO/日志/阻塞 API）
 // ---------------------------------------------------------------------------
-//
-// ！！绝对不能在这个函数里做以下任何事 ！！
-//   - 写文件 / 写日志（上一版就是这样把鼠标搞卡死的）
-//   - 调用 GetAsyncKeyState / GetCursorPos 等系统 API
-//   - 任何可能阻塞的操作
-//
-// 只能读写原子变量，必须微秒级返回。
-//
+
+unsafe extern "system" fn kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam.0 != 0 {
+        let vk = *(lparam.0 as *const u32); // KBDLLHOOKSTRUCT.vkCode 位于偏移 0
+        if is_alt_vk(vk) {
+            let msg = wparam.0 as u32;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                KBD_HOOK_LIVE.store(true, Ordering::Relaxed);
+                HOOK_ALT.store(true, Ordering::Relaxed);
+            } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                KBD_HOOK_LIVE.store(true, Ordering::Relaxed);
+                HOOK_ALT.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code < 0 {
         return CallNextHookEx(None, code, wparam, lparam);
@@ -132,12 +172,26 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
                 HOOK_Y.store(y, Ordering::Relaxed);
             }
             HOOK_R.store(true, Ordering::Relaxed);
+            let alt = if KBD_HOOK_LIVE.load(Ordering::Relaxed) {
+                HOOK_ALT.load(Ordering::Relaxed)
+            } else {
+                crate::input::rawinput::ALT_DOWN.load(Ordering::Relaxed)
+            };
+            if should_swallow_rbutton(
+                true,
+                ENABLED.load(Ordering::Relaxed),
+                SUPPRESS_MENU.load(Ordering::Relaxed),
+                alt,
+                &SWALLOWED_R_DOWN,
+            ) {
+                return LRESULT(1);
+            }
         }
         WM_RBUTTONUP => {
             HOOK_R.store(false, Ordering::Relaxed);
-            if SUPPRESS_MENU.load(Ordering::Relaxed)
-                && DRAG_ACTIVE_FOR_HOOK.swap(false, Ordering::Relaxed)
-            {
+            // 仅当对应的 WM_RBUTTONDOWN 确实被我们吞掉时才吞掉 WM_RBUTTONUP，
+            // 无论中途是否松开 Alt / 按 Esc / 修改设置，都严格保证 DOWN/UP 成对。
+            if should_swallow_rbutton(false, false, false, false, &SWALLOWED_R_DOWN) {
                 return LRESULT(1);
             }
         }
@@ -148,26 +202,47 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     CallNextHookEx(None, code, wparam, lparam)
 }
 
-static mut HOOK: isize = 0;
-
 pub fn install_hook() -> bool {
     unsafe {
-        match SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0) {
+        let kbd_ok = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0) {
             Ok(h) => {
-                HOOK = h.0 as isize;
+                KBD_HOOK.store(h.0 as isize, Ordering::Relaxed);
                 true
             }
             Err(_) => false,
+        };
+        let mouse_ok = match SetWindowsHookExW(WH_MOUSE_LL, Some(hook_proc), None, 0) {
+            Ok(h) => {
+                MOUSE_HOOK.store(h.0 as isize, Ordering::Relaxed);
+                true
+            }
+            Err(_) => false,
+        };
+        if !mouse_ok && kbd_ok {
+            let kh = KBD_HOOK.swap(0, Ordering::Relaxed);
+            if kh != 0 {
+                let _ = UnhookWindowsHookEx(HHOOK(kh as *mut _));
+            }
         }
+        mouse_ok
     }
 }
 
 pub fn uninstall_hook() {
     unsafe {
-        if HOOK != 0 {
-            let _ = UnhookWindowsHookEx(HHOOK(HOOK as *mut _));
-            HOOK = 0;
+        let mh = MOUSE_HOOK.swap(0, Ordering::Relaxed);
+        if mh != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(mh as *mut _));
         }
+        let kh = KBD_HOOK.swap(0, Ordering::Relaxed);
+        if kh != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(kh as *mut _));
+        }
+        HOOK_LIVE.store(false, Ordering::Relaxed);
+        KBD_HOOK_LIVE.store(false, Ordering::Relaxed);
+        HOOK_ALT.store(false, Ordering::Relaxed);
+        HOOK_R.store(false, Ordering::Relaxed);
+        SWALLOWED_R_DOWN.store(false, Ordering::Relaxed);
     }
 }
 
@@ -176,17 +251,25 @@ pub fn uninstall_hook() {
 // ---------------------------------------------------------------------------
 
 pub fn tick() {
-    // 更新 Alt 缓存（钩子回调里读不了，由这里每 tick 更新）
     let alt = alt_down_now();
+    let raw_alt = crate::input::rawinput::alt_down();
+    let st = STATE.load(Ordering::Relaxed);
+
+    // 防 UAC/安全桌面切窗漏掉 WM_KEYUP 导致 HOOK_ALT 卡死：连续 3 拍（~30ms）未按下则复位
+    if st == 0 && !alt && !raw_alt {
+        if ALT_RELEASE_STREAK.fetch_add(1, Ordering::Relaxed) >= 2 {
+            HOOK_ALT.store(false, Ordering::Relaxed);
+        }
+    } else {
+        ALT_RELEASE_STREAK.store(0, Ordering::Relaxed);
+    }
 
     if !ENABLED.load(Ordering::Relaxed) {
-        if STATE.load(Ordering::Relaxed) != 0 {
+        if st != 0 {
             cancel();
         }
         return;
     }
-
-    let st = STATE.load(Ordering::Relaxed);
 
     // Esc 取消
     if st != 0 && async_down(VK_ESCAPE) {
@@ -207,8 +290,10 @@ pub fn tick() {
         let streak = STALE_RAW_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
         if streak >= 20 {
             HOOK_LIVE.store(false, Ordering::Relaxed);
+            KBD_HOOK_LIVE.store(false, Ordering::Relaxed);
+            HOOK_ALT.store(false, Ordering::Relaxed);
             HOOK_R.store(false, Ordering::Relaxed);
-            DRAG_ACTIVE_FOR_HOOK.store(false, Ordering::Relaxed);
+            SWALLOWED_R_DOWN.store(false, Ordering::Relaxed);
         }
     }
 
@@ -219,7 +304,7 @@ pub fn tick() {
     let (r, a) = if hook_alive {
         (HOOK_R.load(Ordering::Relaxed), alt)
     } else if raw_alive {
-        (crate::input::rawinput::right_down(), crate::input::rawinput::alt_down())
+        (crate::input::rawinput::right_down(), raw_alt)
     } else {
         (async_down(VK_RBUTTON), alt)
     };
@@ -254,7 +339,6 @@ pub fn tick() {
             let th = THRESHOLD.load(Ordering::Relaxed) as i64;
             if dx * dx + dy * dy > th * th {
                 STATE.store(2, Ordering::Relaxed);
-                DRAG_ACTIVE_FOR_HOOK.store(hook_alive, Ordering::Relaxed);
                 let (rx, ry, rw, rh) = norm(sx, sy, x, y);
                 set_result(rx, ry, rw, rh);
                 PENDING.store(1, Ordering::Relaxed);
@@ -269,7 +353,6 @@ pub fn tick() {
                 PENDING.store(2, Ordering::Relaxed);
             } else {
                 STATE.store(0, Ordering::Relaxed);
-                DRAG_ACTIVE_FOR_HOOK.store(false, Ordering::Relaxed);
                 let (rx, ry, rw, rh) = norm(sx, sy, x, y);
                 set_result(rx, ry, rw, rh);
                 PENDING.store(3, Ordering::Relaxed);
@@ -289,7 +372,6 @@ fn begin(x: i32, y: i32) {
 
 fn cancel() {
     STATE.store(0, Ordering::Relaxed);
-    DRAG_ACTIVE_FOR_HOOK.store(false, Ordering::Relaxed);
     PENDING.store(4, Ordering::Relaxed);
 }
 
@@ -340,6 +422,39 @@ pub enum Ev {
     Move(i32, i32, i32, i32),
     Finish(i32, i32, i32, i32),
     Cancel,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alt_vk_excludes_ctrl_keys() {
+        assert!(is_alt_vk(0x12)); // VK_MENU
+        assert!(is_alt_vk(0xA4)); // VK_LMENU
+        assert!(is_alt_vk(0xA5)); // VK_RMENU
+        assert!(!is_alt_vk(0xA2)); // VK_LCONTROL
+        assert!(!is_alt_vk(0xA3)); // VK_RCONTROL
+    }
+
+    #[test]
+    fn rbutton_swallow_is_strictly_paired() {
+        let s = AtomicBool::new(false);
+        // Normal right-click without Alt: neither DOWN nor UP swallowed
+        assert!(!should_swallow_rbutton(true, true, true, false, &s));
+        assert!(!should_swallow_rbutton(false, true, true, false, &s));
+
+        // Alt+RMB when enabled & suppress_menu: both DOWN and UP swallowed
+        assert!(should_swallow_rbutton(true, true, true, true, &s));
+        // Even if Alt is released or settings flip mid-drag, matching UP MUST be swallowed
+        assert!(should_swallow_rbutton(false, false, false, false, &s));
+        // Subsequent UP must NOT be swallowed
+        assert!(!should_swallow_rbutton(false, true, true, true, &s));
+
+        // Alt+RMB when suppress_menu=false: neither DOWN nor UP swallowed
+        assert!(!should_swallow_rbutton(true, true, false, true, &s));
+        assert!(!should_swallow_rbutton(false, true, false, true, &s));
+    }
 }
 
 

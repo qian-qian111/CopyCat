@@ -22,8 +22,8 @@ use windows::Win32::UI::Input::{
 };
 
 const VK_MENU: u16 = 0x12;
-const VK_LMENU: u16 = 0xA2;
-const VK_RMENU: u16 = 0xA3;
+const VK_LMENU: u16 = 0xA4;
+const VK_RMENU: u16 = 0xA5;
 
 // RAWMOUSE.usButtonFlags
 const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
