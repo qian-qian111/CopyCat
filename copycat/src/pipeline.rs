@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use crate::capture::{self, overlay};
 use crate::core::config::Config;
 use crate::core::{clipboard, config, history, log, util::truncate};
-use crate::ocr::{ai, paddle, postfix, rules, uia, winocr, OcrLine};
+use crate::ocr::{ai, blocks, paddle, postfix, rules, uia, winocr, OcrLine};
 use crate::text::clean;
-use crate::ui::{mainwin, toast};
+use crate::ui::{mainwin, toast, translate_overlay};
 
 /// 连取拼接缓冲区（concat_mode 开启时累计）
 static CONCAT: Mutex<String> = Mutex::new(String::new());
@@ -53,6 +53,185 @@ pub fn spawn_ocr(x: i32, y: i32, w: i32, h: i32) {
         run_ocr(x, y, w, h);
         OCR_BUSY.store(false, Ordering::SeqCst);
     });
+}
+
+/// 异步执行「图内原位翻译」：跳过 UIA 与剪贴板，走 OCR -> 段落框合并 -> 过滤 -> 缓存/批量翻译 -> 软边圆角覆盖层。
+pub fn spawn_translate_overlay(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    source_hwnd: isize,
+    source_rect: windows::Win32::Foundation::RECT,
+) {
+    if OCR_BUSY.swap(true, Ordering::SeqCst) {
+        log::log("translate overlay skipped: previous task still running");
+        return;
+    }
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            if !overlay::is_active() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(55));
+        run_translate_overlay(x, y, w, h, source_hwnd, source_rect);
+        OCR_BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+fn run_translate_overlay(
+    x: i32,
+    y: i32,
+    ww: i32,
+    hh: i32,
+    source_hwnd: isize,
+    source_rect: windows::Win32::Foundation::RECT,
+) {
+    let c = config::current();
+    let cx = x + ww / 2;
+    let cy = y + hh;
+
+    if !ai::translate_available(&c) {
+        log::log("translate overlay aborted: no API key / local endpoint");
+        toast::show(
+            "请先在「设置」填写 API Key 或本地 Ollama 地址",
+            false,
+            cx,
+            cy,
+            2600,
+        );
+        return;
+    }
+
+    let t_cap = std::time::Instant::now();
+    // 遮罩已隐藏：解析框选中心点底下真正的目标窗口（避免从托盘菜单触发时误绑 CopyCat 自身隐藏窗口）
+    let (pt_hwnd, pt_rect, init_fg) =
+        translate_overlay::capture_target_at_point(x + ww / 2, y + hh / 2);
+    let (bind_hwnd, bind_rect) = if pt_hwnd != 0 {
+        (pt_hwnd, pt_rect)
+    } else {
+        (source_hwnd, source_rect)
+    };
+    let Some(frame) = capture::capture_rect(x, y, ww, hh) else {
+        log::log("translate overlay capture failed");
+        toast::show("✕ 抓屏失败", false, cx, cy, 1800);
+        return;
+    };
+    let cap_ms = t_cap.elapsed().as_millis();
+
+    toast::show("图内识别与翻译中…", true, cx, cy, 15000);
+
+    // 默认直接走 OCR（避免网页 DOM 文本抢跑，专注图片内文字）
+    let t_ocr = std::time::Instant::now();
+    let (raw_lines, det_boxes, dropped_low) = if paddle::available() {
+        match paddle::recognize_raw(&frame) {
+            Ok(raw) => (raw.lines, raw.total_boxes, raw.dropped_low_conf),
+            Err(e) => {
+                log::log(&format!("translate overlay paddle failed: {e}"));
+                toast::show(&format!("✕ OCR: {}", truncate(&e, 36)), false, cx, cy, 2400);
+                return;
+            }
+        }
+    } else {
+        let scaled = frame.upscale(if ww.min(hh) < 140 { 2.0 } else { 1.0 });
+        match winocr::recognize(&scaled, &c.ocr_language) {
+            Ok(out) => {
+                let inv = if ww.min(hh) < 140 { 0.5 } else { 1.0 };
+                let ls: Vec<crate::ocr::types::PLine> = out
+                    .lines
+                    .into_iter()
+                    .map(|l| crate::ocr::types::PLine {
+                        text: l.text,
+                        left: l.left * inv,
+                        top: l.top * inv,
+                        right: l.right * inv,
+                        bottom: l.bottom * inv,
+                        conf: 0.85,
+                    })
+                    .collect();
+                let n = ls.len();
+                (ls, n, 0)
+            }
+            Err(e) => {
+                toast::show(&format!("✕ OCR: {}", truncate(&e, 36)), false, cx, cy, 2400);
+                return;
+            }
+        }
+    };
+    let ocr_ms = t_ocr.elapsed().as_millis();
+
+    let mut blks = blocks::build_blocks(&raw_lines, &frame, x, y);
+    let total_blocks = blks.len();
+    if total_blocks == 0 {
+        toast::show("✕ 图片里没识别到文字", false, cx, cy, 1800);
+        return;
+    }
+
+    // 预过滤邮箱/URL/纯数字/符号/已是中文的段落，减少 Token 与冗余贴纸
+    let mut send_indices: Vec<usize> = Vec::new();
+    let mut send_texts: Vec<String> = Vec::new();
+    for (i, b) in blks.iter().enumerate() {
+        if blocks::is_translatable_block(&b.text, "zh") {
+            send_indices.push(i);
+            send_texts.push(b.text.clone());
+        }
+    }
+    let filtered_out = total_blocks - send_indices.len();
+    if send_texts.is_empty() {
+        toast::show("未检测到需要翻译的外文段落", true, cx, cy, 1800);
+        log::log(&format!(
+            "translate overlay skipped all: total={total_blocks} filtered={filtered_out} cap={cap_ms}ms ocr={ocr_ms}ms"
+        ));
+        return;
+    }
+
+    let t_api = std::time::Instant::now();
+    match ai::translate_blocks_with_stats(&c, &send_texts, "zh") {
+        Ok(res) => {
+            let api_ms = t_api.elapsed().as_millis();
+            for (idx, tr) in send_indices.into_iter().zip(res.texts.into_iter()) {
+                blks[idx].translated = tr;
+            }
+            toast::hide();
+            // 打印最多 3 条样本方便排查「未翻译/过度翻译」
+            let sample: Vec<String> = blks
+                .iter()
+                .filter(|b| !b.translated.trim().is_empty())
+                .take(3)
+                .map(|b| format!("{} -> {}", truncate(&b.text, 22), truncate(&b.translated, 22)))
+                .collect();
+            let (rendered, unchanged) = translate_overlay::show(
+                x,
+                y,
+                ww,
+                hh,
+                blks,
+                bind_hwnd,
+                bind_rect,
+                init_fg,
+            );
+            log::log(&format!(
+                "translate overlay ok: det={det_boxes} dropped={dropped_low} total={total_blocks} filtered={filtered_out} sent={} cache={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",
+                res.sent_count, res.cache_hits, res.model
+            ));
+            if !sample.is_empty() {
+                log::log(&format!("translate sample: {}", sample.join(" | ")));
+            }
+            if rendered == 0 {
+                toast::show("译文与原文一致，未遮挡原图", true, cx, cy, 1600);
+            }
+        }
+        Err(e) => {
+            log::log(&format!(
+                "translate overlay api failed (cap={cap_ms}ms ocr={ocr_ms}ms api={}ms model={}): {e}",
+                t_api.elapsed().as_millis(),
+                ai::effective_translate_model(&c)
+            ));
+            toast::show(&format!("✕ {}", truncate(&e, 42)), false, cx, cy, 2800);
+        }
+    }
 }
 
 fn run_ocr(x: i32, y: i32, ww: i32, hh: i32) {

@@ -137,7 +137,9 @@
       if (S.concat_mode) txt += ' · 拼接 ' + (S.concat_len || 0);
     }
     $('pillText').textContent = txt;
-    $('footTip').textContent = S.paused ? '托盘菜单可恢复' : ('热键 ' + (S.hotkey_pick || 'Alt+Q'));
+    $('footTip').textContent = S.paused
+      ? '托盘菜单可恢复'
+      : ('取字 ' + (S.hotkey_pick || 'Alt+Q') + ' · 翻译 ' + (S.hotkey_translate || 'Alt+T'));
 
     const pm = S.post_mode || 'general';
     document.querySelectorAll('#homePostSeg button').forEach(b => b.classList.toggle('active', b.dataset.post === pm));
@@ -455,6 +457,7 @@
     });
     $('hotkey_pick').value = c.hotkey_pick || '';
     $('hotkey_toggle').value = c.hotkey_toggle || '';
+    $('hotkey_translate').value = c.hotkey_translate || 'Alt+T';
     $('upscale').value = c.upscale;
     $('uia_first').checked = !!c.uia_first;
     $('autostart').checked = !!c.autostart;
@@ -466,6 +469,7 @@
     $('ai_base_url').value = c.ai_base_url || '';
     $('ai_api_key').value = c.ai_api_key || '';
     $('ai_model').value = c.ai_model || '';
+    $('translate_model').value = c.translate_model || '';
     $('ai_fallback_score').value = c.ai_fallback_score;
     $('show_toast').checked = !!c.show_toast;
     $('merge_lines').checked = !!c.merge_lines;
@@ -557,6 +561,7 @@
     return {
       hotkey_pick: $('hotkey_pick').value.trim(),
       hotkey_toggle: $('hotkey_toggle').value.trim(),
+      hotkey_translate: $('hotkey_translate').value.trim(),
       engine: engine,
       theme: settingsTheme,
       uia_first: $('uia_first').checked,
@@ -568,6 +573,7 @@
       ai_base_url: $('ai_base_url').value.trim(),
       ai_api_key: $('ai_api_key').value.trim(),
       ai_model: $('ai_model').value.trim(),
+      translate_model: $('translate_model').value.trim(),
       ai_fallback_score: numOr($('ai_fallback_score').value, 0.85),
       show_toast: $('show_toast').checked,
       merge_lines: $('merge_lines').checked,
@@ -582,6 +588,7 @@
     const cfg = collect();
     if (!cfg.hotkey_pick) cfg.hotkey_pick = 'Alt+Q';
     if (!cfg.hotkey_toggle) cfg.hotkey_toggle = 'Alt+W';
+    if (!cfg.hotkey_translate) cfg.hotkey_translate = 'Alt+T';
     if (cfg.ai_fallback_score < 0) cfg.ai_fallback_score = 0;
     if (cfg.ai_fallback_score > 1) cfg.ai_fallback_score = 1;
     if (cfg.history_limit < 1) cfg.history_limit = 1;
@@ -596,6 +603,7 @@
     if (!DEFAULTS) return;
     $('hotkey_pick').value = DEFAULTS.hotkey_pick;
     $('hotkey_toggle').value = DEFAULTS.hotkey_toggle;
+    $('hotkey_translate').value = DEFAULTS.hotkey_translate || 'Alt+T';
     paintEngine(DEFAULTS.engine);
     paintThemeSeg(DEFAULTS.theme || 'system');
     applyTheme(DEFAULTS.theme || 'system');
@@ -608,6 +616,7 @@
     $('ai_base_url').value = DEFAULTS.ai_base_url;
     $('ai_api_key').value = DEFAULTS.ai_api_key || '';
     $('ai_model').value = DEFAULTS.ai_model;
+    $('translate_model').value = DEFAULTS.translate_model || '';
     $('ai_fallback_score').value = DEFAULTS.ai_fallback_score;
     $('show_toast').checked = !!DEFAULTS.show_toast;
     $('merge_lines').checked = !!DEFAULTS.merge_lines;

@@ -41,6 +41,15 @@ pub static SUPPRESS_MENU: AtomicBool = AtomicBool::new(true);
 pub static HOOK_LIVE: AtomicBool = AtomicBool::new(false);
 /// 钩子累计收到的事件数（用于检测 Windows 超时静默摘钩子）
 static HOOK_EVENTS: AtomicU64 = AtomicU64::new(0);
+/// 滚轮事件序号（供原位翻译覆盖层检测页面滚动并自动隐藏，零 API 开销）
+static WHEEL_SEQ: AtomicU64 = AtomicU64::new(0);
+const WM_MOUSEWHEEL_MSG: u32 = 0x020A;
+const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
+
+#[inline]
+pub fn wheel_seq() -> u64 {
+    WHEEL_SEQ.load(Ordering::Relaxed)
+}
 /// 键盘低级钩子同步维护的 Alt 状态（避免钩子回调里调 GetAsyncKeyState）
 static HOOK_ALT: AtomicBool = AtomicBool::new(false);
 static KBD_HOOK_LIVE: AtomicBool = AtomicBool::new(false);
@@ -194,6 +203,9 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             if should_swallow_rbutton(false, false, false, false, &SWALLOWED_R_DOWN) {
                 return LRESULT(1);
             }
+        }
+        WM_MOUSEWHEEL_MSG | WM_MOUSEHWHEEL_MSG => {
+            WHEEL_SEQ.fetch_add(1, Ordering::Relaxed);
         }
         WM_MOUSEMOVE => {}
         _ => {}

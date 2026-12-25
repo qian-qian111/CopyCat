@@ -1,0 +1,424 @@
+//! 段落框合并与底色采样（供原位图内翻译覆盖层使用）。
+//!
+//! 思路参考 `manga-image-translator` 与 `OverTranslate`：
+//! 保留 OCR 行的精确图像坐标，按 XY-Cut 阅读顺序将同栏相邻折行聚合成段落 `TextBlock`，
+//! 并采样每个段落框外缘中位背景色与自适应前景色，实现无 GPU 的原位贴纸覆写。
+
+use crate::capture::Frame;
+use crate::ocr::types::PLine;
+
+#[derive(Clone, Debug)]
+pub struct TextBlock {
+    /// 屏幕物理像素坐标
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    /// 原始识别段落文本
+    pub text: String,
+    /// 译文（翻译完成后填充）
+    pub translated: String,
+    /// 采样自原图框缘的中位背景色 RGB
+    pub bg_rgb: [u8; 3],
+    /// 自适应高对比度前景色 RGB
+    pub fg_rgb: [u8; 3],
+    /// 块内原始 OCR 行的平均高度（物理像素，用于约束译文字号不超过原文排版）
+    pub avg_line_h: f32,
+}
+
+/// 文本是否包含中日韩汉字（简体/繁体/扩展 A）。
+pub fn has_cjk(s: &str) -> bool {
+    s.chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c))
+}
+
+/// 判断行是否像表格元数据行或版本/URL 行（如 arXiv 的 `Comments:` / `Subjects:` / `Cite as:` / `[Submitted...]`），避免跨行合并。
+fn is_metadata_row(s: &str) -> bool {
+    let t = s.trim();
+    let low = t.to_ascii_lowercase();
+    [
+        "comments:",
+        "subjects:",
+        "cite as:",
+        "journal reference:",
+        "doi:",
+        "from:",
+        "[submi",
+        "arxiv:",
+        "arxiv.",
+        "arx(iv",
+        "related doi:",
+        "https:/",
+        "http:/",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p))
+        || (low.starts_with("[v") && low.contains(']'))
+        || (t.len() <= 24 && t.ends_with(':'))
+}
+
+/// 单条邮箱或 URL 行（绝不应与邻近的作者姓名/机构名合并为同一个段落块）。
+fn is_contact_or_url_line(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if t.contains('@') {
+        return true;
+    }
+    let low = t.to_ascii_lowercase();
+    low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("www.")
+        || (low.contains('.')
+            && [".com", ".edu", ".org", ".net", ".io", ".cn", ".gov", ".arxiv"]
+                .iter()
+                .any(|ext| low.ends_with(ext)))
+}
+
+/// 将 `recognize_raw` 输出的 `PLine`（图像局部坐标）聚合成段落级 `TextBlock`（屏幕物理像素坐标）。
+pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32) -> Vec<TextBlock> {
+    if lines.is_empty() || frame.width <= 0 || frame.height <= 0 {
+        return Vec::new();
+    }
+
+    struct Group {
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        last_left: f32,
+        last_bottom: f32,
+        last_h: f32,
+        line_h_sum: f32,
+        line_count: usize,
+        text: String,
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    for l in lines {
+        let t = l.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lh = (l.bottom - l.top).max(1.0);
+        let is_contact = is_contact_or_url_line(t);
+        let merge = if let Some(g) = groups.last() {
+            let line_h = g.last_h.max(lh);
+            let h_ratio = g.last_h / lh;
+            let v_gap = l.top - g.last_bottom;
+            let left_delta = (l.left - g.last_left).abs();
+            let prev_is_contact = is_contact_or_url_line(&g.text);
+            let prev_ends_heading = g.text.trim_end().ends_with(|c: char| matches!(c, '。' | '！' | '？' | '!' | '?'))
+                || (g.text.trim_end().ends_with('.') && v_gap > line_h * 0.45);
+            let looks_standalone_title = {
+                let s = g.text.trim();
+                (s.starts_with("Fig") || s.starts_with("Figure") || s.starts_with("Table") || s.starts_with("图 ") || s.starts_with("表 "))
+                    && s.chars().count() <= 48
+                    && v_gap > line_h * 0.30
+            };
+            !is_contact
+                && !prev_is_contact
+                && !is_metadata_row(t)
+                && !is_metadata_row(&g.text)
+                && (0.80..=1.25).contains(&h_ratio)
+                && v_gap >= -line_h * 0.65
+                && v_gap <= line_h * 0.42
+                && left_delta <= line_h * 1.15
+                && !prev_ends_heading
+                && !looks_standalone_title
+        } else {
+            false
+        };
+
+        if merge {
+            let g = groups.last_mut().unwrap();
+            let need_space = g
+                .text
+                .chars()
+                .last()
+                .map(|c| c.is_ascii_alphanumeric() || ",.;:!?)]}".contains(c))
+                .unwrap_or(false)
+                && t.chars()
+                    .next()
+                    .map(|c| c.is_ascii_alphanumeric() || "([{\"'".contains(c))
+                    .unwrap_or(false);
+            if need_space {
+                g.text.push(' ');
+            }
+            g.text.push_str(t);
+            g.left = g.left.min(l.left);
+            g.top = g.top.min(l.top);
+            g.right = g.right.max(l.right);
+            g.bottom = g.bottom.max(l.bottom);
+            g.last_left = l.left;
+            g.last_bottom = l.bottom;
+            g.last_h = lh;
+            g.line_h_sum += lh;
+            g.line_count += 1;
+        } else {
+            groups.push(Group {
+                left: l.left,
+                top: l.top,
+                right: l.right,
+                bottom: l.bottom,
+                last_left: l.left,
+                last_bottom: l.bottom,
+                last_h: lh,
+                line_h_sum: lh,
+                line_count: 1,
+                text: t.to_string(),
+            });
+        }
+    }
+
+    let fw = frame.width as f32;
+    let fh = frame.height as f32;
+    groups
+        .into_iter()
+        .map(|g| {
+            let lx = (g.left - 2.0).clamp(0.0, fw - 1.0);
+            let ty = (g.top - 2.0).clamp(0.0, fh - 1.0);
+            let rx = (g.right + 2.0).clamp(lx + 1.0, fw);
+            let by = (g.bottom + 2.0).clamp(ty + 1.0, fh);
+            let bg_rgb = sample_ring_median_bg(
+                frame,
+                lx as i32,
+                ty as i32,
+                rx as i32,
+                by as i32,
+            );
+            let fg_rgb = contrast_fg(bg_rgb);
+            let avg_line_h = g.line_h_sum / (g.line_count.max(1) as f32);
+            TextBlock {
+                left: origin_x + lx.round() as i32,
+                top: origin_y + ty.round() as i32,
+                right: origin_x + rx.round() as i32,
+                bottom: origin_y + by.round() as i32,
+                text: g.text,
+                translated: String::new(),
+                bg_rgb,
+                fg_rgb,
+                avg_line_h,
+            }
+        })
+        .collect()
+}
+
+/// 判断段落是否值得送去翻译（跳过纯邮箱、URL、数字/符号、单字母及已是目标语言的块）。
+pub fn is_translatable_block(text: &str, target: &str) -> bool {
+    let t = text.trim();
+    if t.chars().count() < 2 {
+        return false;
+    }
+    let has_ws = t.chars().any(char::is_whitespace);
+    // 单条邮箱（含 @ 且不含空格，例如 vaswani@google.com）
+    if !has_ws && t.contains('@') {
+        return false;
+    }
+    // 单条 URL / 域名
+    if !has_ws {
+        let low = t.to_ascii_lowercase();
+        if low.starts_with("http://")
+            || low.starts_with("https://")
+            || low.starts_with("www.")
+            || (low.contains('.')
+                && [".com", ".edu", ".org", ".net", ".io", ".cn", ".gov", ".arxiv"]
+                    .iter()
+                    .any(|ext| low.ends_with(ext)))
+        {
+            return false;
+        }
+    }
+    // 剔除只含数字/符号/引用编号/脚注符号的块
+    let mut ascii_letters = 0usize;
+    let mut max_alpha_run = 0usize;
+    let mut cur_run = 0usize;
+    let mut cjk = 0usize;
+    for ch in t.chars() {
+        if ch.is_ascii_alphabetic() {
+            ascii_letters += 1;
+            cur_run += 1;
+            max_alpha_run = max_alpha_run.max(cur_run);
+        } else {
+            cur_run = 0;
+            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                cjk += 1;
+            }
+        }
+    }
+    if target == "en" {
+        return cjk >= 1;
+    }
+    // target == "zh": 需要至少 2 个英文字母且有至少一个 >=2 字母单词；若已是中文为主则跳过
+    if ascii_letters < 2 || max_alpha_run < 2 {
+        return false;
+    }
+    if cjk >= 2 && cjk * 2 >= ascii_letters {
+        return false;
+    }
+    true
+}
+
+/// 忽略大小写、空白与常见标点差异后比较原文与译文是否实质相同（相同则不贴白框覆盖，透出原图）。
+pub fn is_unchanged_translation(orig: &str, translated: &str) -> bool {
+    let tr = translated.trim();
+    if tr.is_empty() {
+        return true;
+    }
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let n1 = norm(orig);
+    let n2 = norm(tr);
+    !n1.is_empty() && n1 == n2
+}
+
+/// 根据背景亮度自动选择高对比度文字前景色。
+pub fn contrast_fg(bg: [u8; 3]) -> [u8; 3] {
+    let lum = 0.299 * bg[0] as f32 + 0.587 * bg[1] as f32 + 0.114 * bg[2] as f32;
+    if lum < 128.0 {
+        [242, 246, 252]
+    } else {
+        [24, 28, 36]
+    }
+}
+
+/// 采样框四周边缘一圈的中位 RGB 背景色（避开框内文字笔画，同时回避 color-key 品红）。
+fn sample_ring_median_bg(frame: &Frame, x1: i32, y1: i32, x2: i32, y2: i32) -> [u8; 3] {
+    let w = frame.width;
+    let h = frame.height;
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let mut push_px = |px: i32, py: i32| {
+        let sx = px.clamp(0, w - 1) as usize;
+        let sy = py.clamp(0, h - 1) as usize;
+        let i = (sy * w as usize + sx) * 4;
+        if i + 2 < frame.bgra.len() {
+            bs.push(frame.bgra[i]);
+            gs.push(frame.bgra[i + 1]);
+            rs.push(frame.bgra[i + 2]);
+        }
+    };
+    let step_x = ((x2 - x1) / 24).max(1);
+    let step_y = ((y2 - y1) / 16).max(1);
+    let mut x = x1;
+    while x < x2 {
+        push_px(x, y1);
+        push_px(x, y2 - 1);
+        x += step_x;
+    }
+    let mut y = y1;
+    while y < y2 {
+        push_px(x1, y);
+        push_px(x2 - 1, y);
+        y += step_y;
+    }
+    if rs.is_empty() {
+        return [250, 250, 248];
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let m = rs.len() / 2;
+    let mut rgb = [rs[m], gs[m], bs[m]];
+    // 避开悬浮层透明色键 RGB(255, 0, 254)
+    if rgb == [255, 0, 254] {
+        rgb[2] = 253;
+    }
+    rgb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_frame(w: i32, h: i32, rgb: [u8; 3]) -> Frame {
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = rgb[2];
+            px[1] = rgb[1];
+            px[2] = rgb[0];
+            px[3] = 255;
+        }
+        Frame { width: w, height: h, bgra }
+    }
+
+    fn mk_line(text: &str, l: f32, t: f32, r: f32, b: f32) -> PLine {
+        PLine { text: text.into(), left: l, top: t, right: r, bottom: b, conf: 0.96 }
+    }
+
+    #[test]
+    fn merges_same_paragraph_keeps_separate_column_and_samples_dark_bg() {
+        let frame = mk_frame(500, 200, [24, 30, 42]);
+        let lines = vec![
+            mk_line("Adaptive margin trimming removes", 10.0, 10.0, 220.0, 28.0),
+            mk_line("horizontal table rules cleanly.", 10.0, 34.0, 210.0, 52.0),
+            // Right column (far horizontal offset -> must NOT merge!)
+            mk_line("Hybrid gating keeps zero cost.", 280.0, 10.0, 470.0, 28.0),
+        ];
+        let blocks = build_blocks(&lines, &frame, 100, 200);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0].text,
+            "Adaptive margin trimming removes horizontal table rules cleanly."
+        );
+        assert_eq!(blocks[0].left, 108);
+        assert_eq!(blocks[0].top, 208);
+        assert_eq!(blocks[0].bg_rgb, [24, 30, 42]);
+        assert_eq!(blocks[0].fg_rgb, [242, 246, 252]);
+        assert_eq!(blocks[1].text, "Hybrid gating keeps zero cost.");
+    }
+
+    #[test]
+    fn filters_emails_urls_symbols_and_unchanged_translations() {
+        assert!(!is_translatable_block("vaswani@google.com", "zh"));
+        assert!(!is_translatable_block("https://arxiv.org/abs/1706.03762", "zh"));
+        assert!(!is_translatable_block("[12] 3.5", "zh"));
+        assert!(!is_translatable_block("*" , "zh"));
+        assert!(!is_translatable_block("这是一段中文说明", "zh"));
+        assert!(is_translatable_block("Attention Is All You Need", "zh"));
+        assert!(is_translatable_block("Google Brain", "zh"));
+        assert!(is_translatable_block("We propose a new simple network architecture.", "zh"));
+
+        assert!(is_unchanged_translation("Ashish Vaswani\"", "Ashish Vaswani*"));
+        assert!(is_unchanged_translation("Google Brain", "Google Brain"));
+        assert!(is_unchanged_translation("Attention Is All You Need", "attention is all you need."));
+        assert!(!is_unchanged_translation("Equal contribution.", "同等贡献。"));
+        assert!(is_unchanged_translation("Equal contribution.", "   "));
+    }
+
+    #[test]
+    fn keeps_email_and_author_height_change_separate() {
+        let frame = mk_frame(400, 160, [251, 251, 250]);
+        let lines = vec![
+            mk_line("Ashish Vaswani", 120.0, 10.0, 280.0, 32.0), // h=22
+            mk_line("Google Brain", 130.0, 38.0, 260.0, 54.0),   // h=16 (ratio 1.375 -> separate!)
+            mk_line("vaswani@google.com", 125.0, 60.0, 275.0, 76.0), // email -> separate!
+        ];
+        let blocks = build_blocks(&lines, &frame, 0, 0);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].text, "Ashish Vaswani");
+        assert_eq!(blocks[1].text, "Google Brain");
+        assert_eq!(blocks[2].text, "vaswani@google.com");
+    }
+
+    #[test]
+    fn keeps_arxiv_metadata_rows_separate_and_tracks_avg_line_h() {
+        let frame = mk_frame(600, 160, [255, 255, 255]);
+        let lines = vec![
+            mk_line("Comments: 15 pages, 5 figures", 10.0, 10.0, 260.0, 26.0),
+            mk_line("Subjects: Computation and Language (cs.CL)", 10.0, 30.0, 340.0, 46.0),
+            mk_line("Cite as: arXiv:1706.03762 [cs.CL]", 10.0, 50.0, 280.0, 66.0),
+        ];
+        let blocks = build_blocks(&lines, &frame, 0, 0);
+        assert_eq!(blocks.len(), 3);
+        assert!((blocks[0].avg_line_h - 16.0).abs() < 0.1);
+        assert!(has_cjk("评论：15页"));
+        assert!(!has_cjk("Attention Is All You Need"));
+    }
+}

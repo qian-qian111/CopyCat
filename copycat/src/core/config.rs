@@ -64,6 +64,8 @@ pub struct Config {
     pub hotkey_pick: String,
     /// 暂停/恢复热键
     pub hotkey_toggle: String,
+    /// 图内原位翻译热键（默认 Alt+T，不覆盖剪贴板）
+    pub hotkey_translate: String,
     /// OCR 语言
     pub ocr_language: String,
     /// 放大倍数，0 表示自动
@@ -98,6 +100,8 @@ pub struct Config {
     pub ai_base_url: String,
     /// 模型名，如 glm-4v-flash / gpt-4o / qwen-vl-plus
     pub ai_model: String,
+    /// 可选：图内翻译/文本翻译专用极速模型（留空则沿用 ai_model，如填 glm-4-flash / qwen-turbo）
+    pub translate_model: String,
     /// API key，为空则不启用 AI 回退
     pub ai_api_key: String,
     /// OCR 质量低于这个分数时调用 AI
@@ -111,6 +115,7 @@ impl Default for Config {
             drag_threshold: 8,
             suppress_menu: true,
             hotkey_toggle: "Alt+W".to_string(),
+            hotkey_translate: "Alt+T".to_string(),
             engine: "paddle".to_string(),
             ocr_mode: "hybrid".to_string(),
             uia_first: true,
@@ -134,6 +139,7 @@ impl Default for Config {
             theme: "system".to_string(),
             ai_base_url: "https://open.bigmodel.cn/api/paas/v4".to_string(),
             ai_model: "glm-4v-flash".to_string(),
+            translate_model: String::new(),
             ai_api_key: String::new(),
             ai_fallback_score: 0.85,
         }
@@ -256,6 +262,11 @@ impl Config {
                         c.hotkey_toggle = v.to_string();
                     }
                 }
+                "hotkey_translate" => {
+                    if !v.is_empty() {
+                        c.hotkey_translate = v.to_string();
+                    }
+                }
                 "engine" => {
                     let e = v.to_ascii_lowercase();
                     if e == "paddle" || e == "win" {
@@ -303,6 +314,9 @@ impl Config {
                     if !v.is_empty() {
                         c.ai_model = v.to_string();
                     }
+                }
+                "translate_model" => {
+                    c.translate_model = v.to_string();
                 }
                 "ai_api_key" => c.ai_api_key = v.to_string(),
                 "ai_api_key_enc" => match crate::core::secret::unprotect(v) {
@@ -355,7 +369,8 @@ impl Config {
         txt.push_str(&format!("# 右键拖动多少像素才算划选（默认 8）\ndrag_threshold = {}\n", self.drag_threshold));
         txt.push_str(&format!("# 拖动结束时是否吞掉软件自带的右键菜单\nsuppress_menu = {}\n\n", b(self.suppress_menu)));
         txt.push_str(&format!("# 备用取字热键（默认 Alt+Q）：弹出框选遮罩，然后左键拖框\nhotkey_pick = {}\n", self.hotkey_pick));
-        txt.push_str(&format!("# 暂停/恢复热键（默认 Alt+W）\nhotkey_toggle = {}\n\n", self.hotkey_toggle));
+        txt.push_str(&format!("# 暂停/恢复热键（默认 Alt+W）\nhotkey_toggle = {}\n", self.hotkey_toggle));
+        txt.push_str(&format!("# 图内原位翻译热键（默认 Alt+T，不覆盖剪贴板）\nhotkey_translate = {}\n\n", self.hotkey_translate));
         txt.push_str("# 本地 OCR 引擎: paddle = PaddleOCR（更准，默认）；win = Windows OCR（更快）\n");
         txt.push_str(&format!("# 运行时按住 Shift 可临时强制用 paddle\nengine = {}\n\n", self.engine));
         txt.push_str("# 识别模式: local = 只用本地；ai = 纯 AI 识图；hybrid = 混合（默认）\n");
@@ -384,6 +399,8 @@ impl Config {
         txt.push_str("# OpenAI: https://api.openai.com/v1   模型 gpt-4o-mini\n");
         txt.push_str(&format!("ai_base_url = {}\n", self.ai_base_url));
         txt.push_str(&format!("ai_model = {}\n", self.ai_model));
+        txt.push_str("# 可选：纯文本/图内翻译专用极速模型（留空沿用 ai_model；智谱建议 glm-4-flash，通义建议 qwen-turbo）\n");
+        txt.push_str(&format!("translate_model = {}\n", self.translate_model));
         // API Key 不写明文：用 Windows DPAPI 加密后存 base64（只有当前 Windows 用户能解开）
         if self.ai_api_key.trim().is_empty() {
             txt.push_str("# API Key（留空 = 不启用 AI；填写后会自动用 DPAPI 加密保存）\nai_api_key_enc = \n");
@@ -440,6 +457,7 @@ mod tests {
              ai_fallback_score = 1.7\n\
              suppress_menu = false\n\
              theme = dark\n\
+             translate_model = glm-4-flash\n\
              unknown_future_key = foo\n",
         );
         assert_eq!(c.drag_threshold, 64);
@@ -449,5 +467,6 @@ mod tests {
         assert!((c.ai_fallback_score - 1.0).abs() < 1e-6);
         assert!(!c.suppress_menu);
         assert_eq!(c.theme, "dark");
+        assert_eq!(c.translate_model, "glm-4-flash");
     }
 }

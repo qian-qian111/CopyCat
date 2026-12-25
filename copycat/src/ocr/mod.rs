@@ -10,6 +10,7 @@
 //! - `rules`   文本分类与质量启发式规则（代码 / 数学公式 / 可疑乱码）
 
 pub mod ai;
+pub mod blocks;
 pub mod native;
 pub mod paddle;
 pub mod postfix;

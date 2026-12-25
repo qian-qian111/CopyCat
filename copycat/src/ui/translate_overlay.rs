@@ -1,0 +1,1176 @@
+//! 图内原位翻译覆盖层（模式 A · v1.1.0-beta.1 软边圆角贴合 + 滚动/切窗自动隐藏）。
+//!
+//! 特点：
+//! - 纯 Win32 `UpdateLayeredWindow` 32 位预乘 Alpha DIB，零 ChromaKey 锯齿、零额外 WebView2、零剪贴板污染；
+//! - 仅在真正有译文且不同于原文的段落 `TextBlock` 上绘制 SDF 抗锯齿圆角软底卡片（无生硬黑框），
+//!   人名/机构/邮箱/未变化英文标题及图表背景 100% 透明透出且鼠标原生直穿；
+//! - 绑定触发前的 `source_hwnd` / 窗口位置 / 滚轮序号：页面滚动、切换窗口、缩放/最小化或按 `Esc` 时毫秒级自动隐藏；
+//! - 右上角圆角深色控制胶囊提供：`看原文 / 看译文`、`穿透`、`钉住`（开启后暂不随滚动/切窗隐藏）、`×`。
+
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+    GdiFlush, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
+    DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    FF_SWISS, FW_MEDIUM, FW_SEMIBOLD, HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
+};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::core::winutil::wide;
+use crate::ocr::blocks::{has_cjk, is_unchanged_translation, TextBlock};
+
+const MSG_TRANS_SHOW: u32 = WM_APP + 110;
+const MSG_TRANS_HIDE: u32 = WM_APP + 111;
+const MSG_TRANS_SYNC: u32 = WM_APP + 112;
+const VK_ESCAPE: i32 = 0x1B;
+
+/// 译文卡片默认不透明度（255 = 完全遮盖原文避免重影透出，配合 SDF 圆角柔边无黑框贴图感）
+const CARD_ALPHA: u8 = 255;
+/// 控制胶囊透明度
+const CAPSULE_ALPHA: u8 = 238;
+
+struct OverlayState {
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+    blocks: Vec<TextBlock>,
+    show_orig: bool,
+    passthrough: bool,
+    pinned: bool,
+    source_hwnd: isize,
+    source_rect: RECT,
+    initial_fg: isize,
+    start_wheel_seq: u64,
+}
+
+static H_OVERLAY: AtomicIsize = AtomicIsize::new(0);
+static H_CAPSULE: AtomicIsize = AtomicIsize::new(0);
+static VISIBLE: AtomicBool = AtomicBool::new(false);
+static STATE: Mutex<OverlayState> = Mutex::new(OverlayState {
+    origin_x: 0,
+    origin_y: 0,
+    width: 10,
+    height: 10,
+    blocks: Vec::new(),
+    show_orig: false,
+    passthrough: false,
+    pinned: false,
+    source_hwnd: 0,
+    source_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+    initial_fg: 0,
+    start_wheel_seq: 0,
+});
+
+#[inline]
+fn dpi_scale(hwnd: HWND, px: i32) -> i32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+    (px * dpi + 48) / 96
+}
+
+#[inline]
+fn luminance(rgb: [u8; 3]) -> f32 {
+    0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32
+}
+
+/// 轻柔边缘描边色（仅作极淡分隔，绝不使用生硬黑框）。
+fn soft_border_rgb(bg: [u8; 3]) -> ([u8; 3], u8) {
+    if luminance(bg) < 128.0 {
+        (
+            [bg[0].saturating_add(28), bg[1].saturating_add(34), bg[2].saturating_add(44)],
+            110,
+        )
+    } else {
+        (
+            [bg[0].saturating_sub(22), bg[1].saturating_sub(20), bg[2].saturating_sub(16)],
+            68,
+        )
+    }
+}
+
+/// 圆角矩形有向距离函数（负值在内部，正值在外部）。
+#[inline]
+fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hw = ((x1 - x0) * 0.5 - r).max(0.0);
+    let hh = ((y1 - y0) * 0.5 - r).max(0.0);
+    let dx = (px - cx).abs() - hw;
+    let dy = (py - cy).abs() - hh;
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+/// 把非预乘前景色 `(rgb, alpha)` 以 SrcOver 合成到预乘 BGRA 像素上。
+#[inline]
+fn blend_premul(px: &mut [u8], rgb: [u8; 3], alpha: u8) {
+    if alpha == 0 {
+        return;
+    }
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let fb = (rgb[2] as u32 * a + 127) / 255;
+    let fg = (rgb[1] as u32 * a + 127) / 255;
+    let fr = (rgb[0] as u32 * a + 127) / 255;
+    let db = px[0] as u32;
+    let dg = px[1] as u32;
+    let dr = px[2] as u32;
+    let da = px[3] as u32;
+    px[0] = (fb + (db * inv + 127) / 255).min(255) as u8;
+    px[1] = (fg + (dg * inv + 127) / 255).min(255) as u8;
+    px[2] = (fr + (dr * inv + 127) / 255).min(255) as u8;
+    px[3] = (a + (da * inv + 127) / 255).min(255) as u8;
+}
+
+/// 在 32 位预乘画布上绘制 SDF 抗锯齿圆角卡片（含极柔描边，无黑框）。
+fn draw_rounded_card(
+    canvas: &mut [u8],
+    cw: i32,
+    ch: i32,
+    rc: RECT,
+    radius: f32,
+    fill_rgb: [u8; 3],
+    fill_alpha: u8,
+    border: Option<([u8; 3], u8)>,
+) {
+    let x0 = rc.left.max(0);
+    let y0 = rc.top.max(0);
+    let x1 = rc.right.min(cw);
+    let y1 = rc.bottom.min(ch);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let fx0 = rc.left as f32;
+    let fy0 = rc.top as f32;
+    let fx1 = rc.right as f32;
+    let fy1 = rc.bottom as f32;
+    let r = radius.min((fx1 - fx0) * 0.5).min((fy1 - fy0) * 0.5).max(0.0);
+
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row = (y * cw * 4) as usize;
+        for x in x0..x1 {
+            let px_c = x as f32 + 0.5;
+            let d = rounded_rect_sdf(px_c, py, fx0, fy0, fx1, fy1, r);
+            let outer_cov = (0.5 - d).clamp(0.0, 1.0);
+            if outer_cov <= 0.001 {
+                continue;
+            }
+            let off = row + (x * 4) as usize;
+            let fa = (fill_alpha as f32 * outer_cov).round() as u8;
+            blend_premul(&mut canvas[off..off + 4], fill_rgb, fa);
+
+            if let Some((brgb, ba_max)) = border {
+                if d >= -1.6 && d <= 0.6 {
+                    // 1px 内侧柔边描边
+                    let ring_cov = (1.0 - (d + 0.55).abs() / 0.85).clamp(0.0, 1.0) * outer_cov;
+                    let ba = (ba_max as f32 * ring_cov).round() as u8;
+                    blend_premul(&mut canvas[off..off + 4], brgb, ba);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn make_font(px: i32, semibold: bool) -> windows::Win32::Graphics::Gdi::HFONT {
+    let face = wide("Microsoft YaHei UI");
+    CreateFontW(
+        -px.max(9),
+        0,
+        0,
+        0,
+        if semibold { FW_SEMIBOLD.0 as i32 } else { FW_MEDIUM.0 as i32 },
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_TT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        ANTIALIASED_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+        PCWSTR(face.as_ptr()),
+    )
+}
+
+unsafe fn create_topdown_dib(
+    w: i32,
+    h: i32,
+) -> Option<(
+    windows::Win32::Graphics::Gdi::HDC,
+    windows::Win32::Graphics::Gdi::HBITMAP,
+    HGDIOBJ,
+    *mut u8,
+)> {
+    let mut bi = BITMAPINFO::default();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB.0;
+
+    let dc = CreateCompatibleDC(None);
+    if dc.is_invalid() {
+        return None;
+    }
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let dib = match CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = DeleteDC(dc);
+            return None;
+        }
+    };
+    if bits.is_null() {
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(dc);
+        return None;
+    }
+    let old = SelectObject(dc, HGDIOBJ(dib.0));
+    Some((dc, dib, old, bits as *mut u8))
+}
+
+/// 在单独的黑底灰度抗锯齿 DIB 上绘制白字，再把灰度覆盖率干净合成到预乘 ARGB 画布上。
+unsafe fn draw_text_onto_canvas(
+    canvas: &mut [u8],
+    cw: i32,
+    ch: i32,
+    rc: RECT,
+    text: &str,
+    fg: [u8; 3],
+    font_px: i32,
+    semibold: bool,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let tw = (rc.right - rc.left).max(0);
+    let th = (rc.bottom - rc.top).max(0);
+    if tw < 2 || th < 2 {
+        return;
+    }
+    let mut u16_buf: Vec<u16> = text.encode_utf16().collect();
+    if u16_buf.is_empty() {
+        return;
+    }
+    let Some((sdc, sdib, sold, sbits)) = create_topdown_dib(tw, th) else {
+        return;
+    };
+    let sslice = std::slice::from_raw_parts_mut(sbits, (tw * th * 4) as usize);
+    sslice.fill(0);
+
+    let font = make_font(font_px, semibold);
+    let old_f = SelectObject(sdc, font);
+    SetBkMode(sdc, TRANSPARENT);
+    SetTextColor(sdc, COLORREF(0x00FFFFFF));
+    let mut local_rc = RECT { left: 0, top: 0, right: tw, bottom: th };
+    let _ = DrawTextW(sdc, &mut u16_buf, &mut local_rc, flags);
+    let _ = GdiFlush();
+
+    for sy in 0..th {
+        let dy = rc.top + sy;
+        if dy < 0 || dy >= ch {
+            continue;
+        }
+        let srow = (sy * tw * 4) as usize;
+        let drow = (dy * cw * 4) as usize;
+        for sx in 0..tw {
+            let dx = rc.left + sx;
+            if dx < 0 || dx >= cw {
+                continue;
+            }
+            let soff = srow + (sx * 4) as usize;
+            let cov = sslice[soff].max(sslice[soff + 1]).max(sslice[soff + 2]);
+            if cov > 0 {
+                let doff = drow + (dx * 4) as usize;
+                blend_premul(&mut canvas[doff..doff + 4], fg, cov);
+            }
+        }
+    }
+
+    SelectObject(sdc, old_f);
+    let _ = DeleteObject(font);
+    SelectObject(sdc, sold);
+    let _ = DeleteObject(HGDIOBJ(sdib.0));
+    let _ = DeleteDC(sdc);
+}
+
+unsafe fn fit_font_and_draw_canvas(
+    canvas: &mut [u8],
+    cw: i32,
+    ch: i32,
+    rc: RECT,
+    text: &str,
+    fg: [u8; 3],
+    dpi_min: i32,
+    dpi_max: i32,
+) {
+    let pad_x = ((rc.right - rc.left) / 30).clamp(3, 8);
+    let box_total_h = rc.bottom - rc.top;
+    let pad_y = if box_total_h < dpi_min * 2 + 4 {
+        1
+    } else {
+        (box_total_h / 20).clamp(2, 5)
+    };
+    let inner = RECT {
+        left: rc.left + pad_x,
+        top: rc.top + pad_y,
+        right: (rc.right - pad_x).max(rc.left + pad_x + 4),
+        bottom: (rc.bottom - pad_y).max(rc.top + pad_y + 4),
+    };
+    let box_w = inner.right - inner.left;
+    let box_h = inner.bottom - inner.top;
+    let mut u16_buf: Vec<u16> = text.encode_utf16().collect();
+    if u16_buf.is_empty() {
+        return;
+    }
+
+    let mdc = CreateCompatibleDC(None);
+    if mdc.is_invalid() {
+        return;
+    }
+    let chars = text.chars().count().max(1) as f32;
+    let est = ((box_w as f32 * box_h as f32) / (chars * 1.12)).sqrt() as i32;
+    let hi = est.clamp(dpi_min, dpi_max.min(box_h.max(dpi_min)));
+    let mut chosen = dpi_min;
+    let mut measured_h = box_h;
+    let mut sz = hi;
+    while sz >= dpi_min {
+        let f = make_font(sz, false);
+        let old = SelectObject(mdc, f);
+        let mut calc = RECT { left: 0, top: 0, right: box_w, bottom: 0 };
+        let _ = DrawTextW(
+            mdc,
+            &mut u16_buf,
+            &mut calc,
+            DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+        );
+        SelectObject(mdc, old);
+        let _ = DeleteObject(f);
+        let h_used = calc.bottom - calc.top;
+        measured_h = h_used;
+        if h_used <= box_h {
+            chosen = sz;
+            break;
+        }
+        sz -= if sz > 18 { 2 } else { 1 };
+    }
+    let _ = DeleteDC(mdc);
+
+    // 若译文高度小于卡片高度，垂直居中对齐原排版基线；超出则末尾优雅省略
+    let draw_rc = if measured_h < box_h {
+        let dy = (box_h - measured_h) / 2;
+        RECT {
+            left: inner.left,
+            top: inner.top + dy,
+            right: inner.right,
+            bottom: inner.bottom,
+        }
+    } else {
+        inner
+    };
+    let flags = if measured_h > box_h {
+        DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS
+    } else {
+        DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX
+    };
+    draw_text_onto_canvas(canvas, cw, ch, draw_rc, text, fg, chosen, false, flags);
+}
+
+unsafe fn push_layered_window(
+    hwnd: HWND,
+    ox: i32,
+    oy: i32,
+    w: i32,
+    h: i32,
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+) {
+    let pt_dst = POINT { x: ox, y: oy };
+    let pt_src = POINT { x: 0, y: 0 };
+    let size = SIZE { cx: w, cy: h };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let res = UpdateLayeredWindow(
+        hwnd,
+        None,
+        Some(&pt_dst),
+        Some(&size),
+        mem_dc,
+        Some(&pt_src),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    );
+    if let Err(e) = res {
+        crate::core::log::log(&format!(
+            "translate overlay UpdateLayeredWindow failed (ox={ox}, oy={oy}, w={w}, h={h}): {e}"
+        ));
+    }
+}
+
+unsafe fn render_overlay(hwnd: HWND) {
+    let (ox, oy, w, h, blocks, passthrough, show_orig) = {
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.origin_x,
+            g.origin_y,
+            g.width.max(16),
+            g.height.max(16),
+            g.blocks.clone(),
+            g.passthrough,
+            g.show_orig,
+        )
+    };
+    apply_passthrough(hwnd, passthrough);
+    if show_orig {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
+    let Some((dc, dib, old, bits)) = create_topdown_dib(w, h) else {
+        return;
+    };
+    let canvas = std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize);
+    canvas.fill(0);
+
+    let min_px = dpi_scale(hwnd, 8);
+    let max_px = dpi_scale(hwnd, 26);
+    let radius = dpi_scale(hwnd, 5) as f32;
+    let expand = dpi_scale(hwnd, 1);
+
+    // 先收集有效卡片矩形，消除垂直重叠（防止下一行卡片底色盖掉上一行文字）
+    let mut items: Vec<(RECT, &TextBlock, &str)> = Vec::with_capacity(blocks.len());
+    for b in &blocks {
+        let text = b.translated.trim();
+        if text.is_empty() || is_unchanged_translation(&b.text, text) || !has_cjk(text) {
+            continue;
+        }
+        let brc = RECT {
+            left: (b.left - ox - expand).max(0),
+            top: (b.top - oy - expand).max(0),
+            right: (b.right - ox + expand).min(w),
+            bottom: (b.bottom - oy + expand).min(h),
+        };
+        if brc.right <= brc.left + 6 || brc.bottom <= brc.top + 6 {
+            continue;
+        }
+        items.push((brc, b, text));
+    }
+    resolve_vertical_overlaps(&mut items);
+
+    // Pass 1：先画全部圆角软底卡片
+    for (brc, b, _) in &items {
+        draw_rounded_card(
+            canvas,
+            w,
+            h,
+            *brc,
+            radius,
+            b.bg_rgb,
+            CARD_ALPHA,
+            Some(soft_border_rgb(b.bg_rgb)),
+        );
+    }
+    // Pass 2：再画全部文字（DBNet UNCLIP 框高约为实际字高 1.45~1.6 倍，按 0.72 封顶可 1:1 匹配原排版字号）
+    for (brc, b, text) in &items {
+        let line_cap = ((b.avg_line_h * 0.72).round() as i32).clamp(min_px, max_px);
+        fit_font_and_draw_canvas(canvas, w, h, *brc, text, b.fg_rgb, min_px, line_cap);
+    }
+
+    push_layered_window(hwnd, ox, oy, w, h, dc);
+    let _ = SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        ox,
+        oy,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+
+    SelectObject(dc, old);
+    let _ = DeleteObject(HGDIOBJ(dib.0));
+    let _ = DeleteDC(dc);
+}
+
+/// 控制胶囊 4 键切分边界：[看原文/看译文, 穿透, 钉住, ×]
+fn capsule_splits(w: i32) -> (i32, i32, i32) {
+    let x1 = w * 32 / 100;
+    let x2 = w * 60 / 100;
+    let x3 = w * 86 / 100;
+    (x1, x2, x3)
+}
+
+unsafe fn render_capsule(cap: HWND, show_win: bool) {
+    let (ox, oy, w, h, show_orig, passthrough, pinned) = {
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.origin_x,
+            g.origin_y,
+            g.width,
+            g.height,
+            g.show_orig,
+            g.passthrough,
+            g.pinned,
+        )
+    };
+    let cw = dpi_scale(cap, 268);
+    let ch = dpi_scale(cap, 32);
+    let (vx, vy, vw, vh) = crate::capture::virtual_screen();
+    let cx = (ox + w - cw).clamp(vx + 6, (vx + vw - cw - 6).max(vx + 6));
+    let mut cy = oy - ch - 8;
+    if cy < vy + 6 {
+        cy = (oy + h + 8).min((vy + vh - ch - 6).max(vy + 6));
+    }
+
+    let Some((dc, dib, old, bits)) = create_topdown_dib(cw, ch) else {
+        return;
+    };
+    let canvas = std::slice::from_raw_parts_mut(bits, (cw * ch * 4) as usize);
+    canvas.fill(0);
+
+    let pill = RECT { left: 0, top: 0, right: cw, bottom: ch };
+    let radius = (ch as f32) * 0.48;
+    draw_rounded_card(
+        canvas,
+        cw,
+        ch,
+        pill,
+        radius,
+        [29, 34, 43],
+        CAPSULE_ALPHA,
+        Some(([88, 98, 118], 130)),
+    );
+
+    let (x1, x2, x3) = capsule_splits(cw);
+    let pad = 3;
+    let inner_r = radius - 2.0;
+    if show_orig {
+        draw_rounded_card(
+            canvas,
+            cw,
+            ch,
+            RECT { left: pad, top: pad, right: x1 - 1, bottom: ch - pad },
+            inner_r,
+            [37, 99, 235],
+            235,
+            None,
+        );
+    }
+    if passthrough {
+        draw_rounded_card(
+            canvas,
+            cw,
+            ch,
+            RECT { left: x1 + 1, top: pad, right: x2 - 1, bottom: ch - pad },
+            inner_r,
+            [5, 150, 105],
+            235,
+            None,
+        );
+    }
+    if pinned {
+        draw_rounded_card(
+            canvas,
+            cw,
+            ch,
+            RECT { left: x2 + 1, top: pad, right: x3 - 1, bottom: ch - pad },
+            inner_r,
+            [217, 119, 6],
+            230,
+            None,
+        );
+    }
+
+    // 柔和竖分隔线
+    let div_y0 = dpi_scale(cap, 8);
+    let div_y1 = ch - div_y0;
+    for dx in [x1, x2, x3] {
+        if dx <= 0 || dx >= cw {
+            continue;
+        }
+        for y in div_y0..div_y1 {
+            let off = ((y * cw + dx) * 4) as usize;
+            blend_premul(&mut canvas[off..off + 4], [120, 132, 154], 110);
+        }
+    }
+
+    let font_px = dpi_scale(cap, 12);
+    let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    let fg = [242, 246, 252];
+    draw_text_onto_canvas(
+        canvas,
+        cw,
+        ch,
+        RECT { left: 2, top: 0, right: x1, bottom: ch },
+        if show_orig { "看译文" } else { "看原文" },
+        fg,
+        font_px,
+        true,
+        flags,
+    );
+    draw_text_onto_canvas(
+        canvas,
+        cw,
+        ch,
+        RECT { left: x1, top: 0, right: x2, bottom: ch },
+        if passthrough { "穿透中" } else { "穿透" },
+        fg,
+        font_px,
+        true,
+        flags,
+    );
+    draw_text_onto_canvas(
+        canvas,
+        cw,
+        ch,
+        RECT { left: x2, top: 0, right: x3, bottom: ch },
+        if pinned { "已钉" } else { "钉住" },
+        fg,
+        font_px,
+        true,
+        flags,
+    );
+    draw_text_onto_canvas(
+        canvas,
+        cw,
+        ch,
+        RECT { left: x3, top: 0, right: cw - 2, bottom: ch },
+        "×",
+        fg,
+        font_px + 2,
+        true,
+        flags,
+    );
+
+    push_layered_window(cap, cx, cy, cw, ch, dc);
+    if show_win {
+        let _ = SetWindowPos(
+            cap,
+            HWND_TOPMOST,
+            cx,
+            cy,
+            cw,
+            ch,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+
+    SelectObject(dc, old);
+    let _ = DeleteObject(HGDIOBJ(dib.0));
+    let _ = DeleteDC(dc);
+}
+
+unsafe fn apply_passthrough(hwnd: HWND, on: bool) {
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    let target = if on {
+        ex | WS_EX_TRANSPARENT.0
+    } else {
+        ex & !WS_EX_TRANSPARENT.0
+    };
+    if target != ex {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target as isize);
+    }
+}
+
+unsafe extern "system" fn overlay_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        MSG_TRANS_SHOW => {
+            render_overlay(hwnd);
+            let cap = HWND(H_CAPSULE.load(Ordering::SeqCst) as *mut _);
+            if !cap.0.is_null() {
+                render_capsule(cap, true);
+            }
+            LRESULT(0)
+        }
+        MSG_TRANS_SYNC => {
+            render_overlay(hwnd);
+            let cap = HWND(H_CAPSULE.load(Ordering::SeqCst) as *mut _);
+            if !cap.0.is_null() {
+                render_capsule(cap, false);
+            }
+            LRESULT(0)
+        }
+        MSG_TRANS_HIDE => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            let cap = HWND(H_CAPSULE.load(Ordering::SeqCst) as *mut _);
+            if !cap.0.is_null() {
+                let _ = ShowWindow(cap, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            hide();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn capsule_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_LBUTTONUP => {
+            let x = (lp.0 & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let (x1, x2, x3) = capsule_splits(rc.right - rc.left);
+            if x < x1 {
+                toggle_orig();
+            } else if x < x2 {
+                toggle_passthrough();
+            } else if x < x3 {
+                toggle_pin();
+            } else {
+                hide();
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            hide();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+pub fn init(instance: isize) {
+    unsafe {
+        let hinst = HINSTANCE(instance as *mut _);
+
+        let cls_ov = wide("CopyCatTransOverlay");
+        let wc_ov = WNDCLASSW {
+            lpfnWndProc: Some(overlay_wndproc),
+            hInstance: hinst,
+            lpszClassName: PCWSTR(cls_ov.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_ov);
+
+        // 注意：WS_EX_LAYERED + UpdateLayeredWindow 模式下绝不能调用 SetLayeredWindowAttributes
+        if let Ok(h) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            PCWSTR(cls_ov.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            10,
+            10,
+            None,
+            None,
+            hinst,
+            None,
+        ) {
+            H_OVERLAY.store(h.0 as isize, Ordering::SeqCst);
+        }
+
+        let cls_cap = wide("CopyCatTransCapsule");
+        let wc_cap = WNDCLASSW {
+            lpfnWndProc: Some(capsule_wndproc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+            lpszClassName: PCWSTR(cls_cap.as_ptr()),
+            ..Default::default()
+        };
+        RegisterClassW(&wc_cap);
+
+        if let Ok(h) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            PCWSTR(cls_cap.as_ptr()),
+            PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            268,
+            32,
+            None,
+            None,
+            hinst,
+            None,
+        ) {
+            H_CAPSULE.store(h.0 as isize, Ordering::SeqCst);
+        }
+    }
+}
+
+pub fn is_visible() -> bool {
+    VISIBLE.load(Ordering::SeqCst)
+}
+
+/// 判断窗口是否属于 CopyCat 自身进程（排除托盘隐藏窗 `CopyCatMain`、主界面、遮罩、覆盖层与胶囊）。
+pub fn is_own_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
+/// 在弹出全屏框选遮罩**之前**捕获源窗口句柄与位置（排除 CopyCat 自身进程全部窗口，避免托盘菜单误绑隐藏窗）。
+pub fn capture_source_window() -> (isize, RECT) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || is_own_window(fg) {
+            return (0, RECT::default());
+        }
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(fg, &mut rc);
+        (fg.0 as isize, rc)
+    }
+}
+
+/// 在框选遮罩隐藏后，通过选区中心坐标解析真正被翻译的目标顶层窗口 `(target_hwnd, target_rect, initial_fg)`。
+/// 即使从托盘菜单或主界面触发（触发瞬间前台窗口是 CopyCat 自身），也能准确绑定底下的 Edge / PDF / 图片查看器。
+pub fn capture_target_at_point(cx: i32, cy: i32) -> (isize, RECT, isize) {
+    unsafe {
+        let pt = POINT { x: cx, y: cy };
+        let w = WindowFromPoint(pt);
+        let root = if !w.0.is_null() {
+            GetAncestor(w, GA_ROOT)
+        } else {
+            HWND::default()
+        };
+        let target = if !root.0.is_null() && !is_own_window(root) {
+            root
+        } else {
+            HWND::default()
+        };
+        let mut rc = RECT::default();
+        let target_raw = if !target.0.is_null() {
+            let _ = GetWindowRect(target, &mut rc);
+            target.0 as isize
+        } else {
+            0
+        };
+        let fg = GetForegroundWindow();
+        let initial_fg = if !fg.0.is_null() && !is_own_window(fg) {
+            fg.0 as isize
+        } else {
+            target_raw
+        };
+        (target_raw, rc, initial_fg)
+    }
+}
+
+/// 纯函数：判断当前状态是否应自动隐藏（便于单元测试）。
+#[allow(clippy::too_many_arguments)]
+fn should_auto_hide(
+    pinned: bool,
+    esc_pressed: bool,
+    source_hwnd: isize,
+    initial_fg: isize,
+    fg_hwnd: isize,
+    fg_is_own: bool,
+    source_alive: bool,
+    source_minimized: bool,
+    rect_changed: bool,
+    wheel_changed: bool,
+) -> bool {
+    if esc_pressed {
+        return true;
+    }
+    if pinned {
+        return false;
+    }
+    if wheel_changed {
+        return true;
+    }
+    if source_hwnd != 0 && (!source_alive || source_minimized || rect_changed) {
+        return true;
+    }
+    if fg_hwnd != 0 && !fg_is_own {
+        let matches_src = source_hwnd != 0 && fg_hwnd == source_hwnd;
+        let matches_init = initial_fg != 0 && fg_hwnd == initial_fg;
+        if (source_hwnd != 0 || initial_fg != 0) && !matches_src && !matches_init {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn rect_differs(a: RECT, b: RECT) -> bool {
+    (a.left - b.left).abs() > 2
+        || (a.top - b.top).abs() > 2
+        || (a.right - b.right).abs() > 2
+        || (a.bottom - b.bottom).abs() > 2
+}
+
+/// 工作线程周期性调用（约每 30ms）：未「钉住」时检测到滚动、切窗、源窗移动/缩放/最小化或按 `Esc` 即立刻隐藏。
+pub fn poll_auto_hide() {
+    if !is_visible() {
+        return;
+    }
+    let esc = !crate::capture::overlay::is_active()
+        && unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16) & 0x8000 != 0 };
+
+    let (pinned, src_hwnd, src_rect, init_fg, start_wheel) = {
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        (g.pinned, g.source_hwnd, g.source_rect, g.initial_fg, g.start_wheel_seq)
+    };
+    let wheel_changed = crate::input::hook::wheel_seq() != start_wheel;
+
+    let (fg_raw, fg_is_own, alive, iconic, rc_changed) = unsafe {
+        let fg = GetForegroundWindow();
+        let fg_own = is_own_window(fg);
+        let (alive, iconic, changed) = if src_hwnd != 0 {
+            let src = HWND(src_hwnd as *mut _);
+            let alive = IsWindow(src).as_bool();
+            let iconic = alive && IsIconic(src).as_bool();
+            let mut cur_rc = RECT::default();
+            let got = alive && GetWindowRect(src, &mut cur_rc).is_ok();
+            let changed = got && rect_differs(cur_rc, src_rect);
+            (alive, iconic, changed)
+        } else {
+            (true, false, false)
+        };
+        (fg.0 as isize, fg_own, alive, iconic, changed)
+    };
+
+    if should_auto_hide(
+        pinned,
+        esc,
+        src_hwnd,
+        init_fg,
+        fg_raw,
+        fg_is_own,
+        alive,
+        iconic,
+        rc_changed,
+        wheel_changed,
+    ) {
+        crate::core::log::log(&format!(
+            "translate overlay auto-hide (esc={esc}, wheel={wheel_changed}, src={src_hwnd}, init_fg={init_fg}, fg={fg_raw}, fg_own={fg_is_own}, alive={alive}, iconic={iconic}, rect_changed={rc_changed})"
+        ));
+        hide();
+    }
+}
+
+/// 消除相邻水平重叠卡片的轻微垂直重叠：沿中线对称切分并保留 1px 呼吸缝，绝不互相裁字。
+fn resolve_vertical_overlaps<T>(items: &mut [(RECT, T, &str)]) {
+    let n = items.len();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (a, b) = (items[i].0, items[j].0);
+            let h_overlap = a.right.min(b.right) - a.left.max(b.left);
+            if h_overlap <= 4 {
+                continue;
+            }
+            let v_overlap = a.bottom.min(b.bottom) - a.top.max(b.top);
+            if v_overlap <= 0 {
+                continue;
+            }
+            let min_h = (a.bottom - a.top).min(b.bottom - b.top);
+            // 仅处理轻中度垂直侵占（避免误拆真正完全嵌套的盒子）
+            if v_overlap < min_h * 7 / 10 {
+                if a.top <= b.top {
+                    let mid = (a.bottom + b.top) / 2;
+                    items[i].0.bottom = mid.max(a.top + 8);
+                    items[j].0.top = (mid + 1).min(b.bottom - 8);
+                } else {
+                    let mid = (b.bottom + a.top) / 2;
+                    items[j].0.bottom = mid.max(b.top + 8);
+                    items[i].0.top = (mid + 1).min(a.bottom - 8);
+                }
+            }
+        }
+    }
+}
+
+/// 线程安全：更新有效译文块并投递 UI 线程弹出原位覆盖层。
+/// 返回 `(实际渲染块数, 因译文与原文相同或无中文而跳过的块数)`。
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+    blocks: Vec<TextBlock>,
+    source_hwnd: isize,
+    source_rect: RECT,
+    initial_fg: isize,
+) -> (usize, usize) {
+    let h_ov = H_OVERLAY.load(Ordering::SeqCst);
+    let mut usable: Vec<TextBlock> = Vec::with_capacity(blocks.len());
+    let mut unchanged = 0usize;
+    for b in blocks {
+        if b.translated.trim().is_empty() {
+            continue;
+        }
+        if is_unchanged_translation(&b.text, &b.translated) || !has_cjk(&b.translated) {
+            unchanged += 1;
+            continue;
+        }
+        usable.push(b);
+    }
+    let count = usable.len();
+    if h_ov == 0 || count == 0 {
+        return (0, unchanged);
+    }
+    let wheel = crate::input::hook::wheel_seq();
+    {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        g.origin_x = origin_x;
+        g.origin_y = origin_y;
+        g.width = width.max(16);
+        g.height = height.max(16);
+        g.blocks = usable;
+        g.show_orig = false;
+        g.passthrough = false;
+        g.pinned = false;
+        g.source_hwnd = source_hwnd;
+        g.source_rect = source_rect;
+        g.initial_fg = initial_fg;
+        g.start_wheel_seq = wheel;
+    }
+    VISIBLE.store(true, Ordering::SeqCst);
+    unsafe {
+        let _ = PostMessageW(HWND(h_ov as *mut _), MSG_TRANS_SHOW, WPARAM(0), LPARAM(0));
+    }
+    (count, unchanged)
+}
+
+pub fn hide() {
+    if !VISIBLE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let h_ov = H_OVERLAY.load(Ordering::SeqCst);
+    if h_ov != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h_ov as *mut _), MSG_TRANS_HIDE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn toggle_orig() {
+    if !is_visible() {
+        return;
+    }
+    {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        g.show_orig = !g.show_orig;
+    }
+    post_sync();
+}
+
+pub fn toggle_passthrough() {
+    if !is_visible() {
+        return;
+    }
+    {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        g.passthrough = !g.passthrough;
+    }
+    post_sync();
+}
+
+pub fn toggle_pin() {
+    if !is_visible() {
+        return;
+    }
+    let wheel = crate::input::hook::wheel_seq();
+    let pinned_now = {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        g.pinned = !g.pinned;
+        if !g.pinned {
+            g.start_wheel_seq = wheel;
+            if g.source_hwnd != 0 {
+                unsafe {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(HWND(g.source_hwnd as *mut _), &mut rc).is_ok() {
+                        g.source_rect = rc;
+                    }
+                }
+                g.initial_fg = g.source_hwnd;
+            } else {
+                let (new_src, new_rc) = capture_source_window();
+                if new_src != 0 {
+                    g.source_hwnd = new_src;
+                    g.source_rect = new_rc;
+                    g.initial_fg = new_src;
+                }
+            }
+        }
+        g.pinned
+    };
+    crate::core::log::log(&format!("translate overlay pin -> {pinned_now}"));
+    post_sync();
+}
+
+fn post_sync() {
+    let h_ov = H_OVERLAY.load(Ordering::SeqCst);
+    if h_ov != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h_ov as *mut _), MSG_TRANS_SYNC, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_hide_respects_pin_wheel_focus_and_esc() {
+        // Pinned: ignores scroll and window switch, still respects Esc
+        assert!(!should_auto_hide(true, false, 10, 10, 20, false, true, false, true, true));
+        assert!(should_auto_hide(true, true, 10, 10, 10, false, true, false, false, false));
+
+        // Unpinned: hides on wheel scroll
+        assert!(should_auto_hide(false, false, 10, 10, 10, false, true, false, false, true));
+        // Unpinned: hides on switching to another app
+        assert!(should_auto_hide(false, false, 10, 10, 99, false, true, false, false, false));
+        // Unpinned: stays visible when focusing own process windows (tray/overlay/capsule)
+        assert!(!should_auto_hide(false, false, 10, 10, 2425522, true, true, false, false, false));
+        // Unpinned tray-menu case: target Edge=329050 stays visible when Edge is foreground
+        assert!(!should_auto_hide(false, false, 329050, 329050, 329050, false, true, false, false, false));
+        // Unpinned: hides on minimize / resize / close
+        assert!(should_auto_hide(false, false, 10, 10, 10, false, true, true, false, false));
+        assert!(should_auto_hide(false, false, 10, 10, 10, false, true, false, true, false));
+        assert!(should_auto_hide(false, false, 10, 10, 10, false, false, false, false, false));
+    }
+
+    #[test]
+    fn rounded_sdf_and_capsule_layout_are_valid() {
+        assert!(rounded_rect_sdf(50.0, 50.0, 0.0, 0.0, 100.0, 100.0, 8.0) < 0.0);
+        assert!(rounded_rect_sdf(0.0, 0.0, 0.0, 0.0, 100.0, 100.0, 8.0) > 0.0);
+        let (x1, x2, x3) = capsule_splits(268);
+        assert!(0 < x1 && x1 < x2 && x2 < x3 && x3 < 268);
+    }
+
+    #[test]
+    fn resolve_vertical_overlaps_splits_touching_rows_at_midpoint() {
+        let mut items = vec![
+            (RECT { left: 10, top: 10, right: 200, bottom: 34 }, 0, "a"),
+            (RECT { left: 10, top: 26, right: 220, bottom: 50 }, 1, "b"),
+        ];
+        resolve_vertical_overlaps(&mut items);
+        assert!(items[0].0.bottom < items[1].0.top);
+    }
+}

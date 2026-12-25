@@ -3,7 +3,7 @@
 //! 不用低级钩子——火绒等安全软件会拦，浏览器手势也会抢右键。
 //! 热键走系统注册，稳定、无冲突、不打扰任何其他软件。
 
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     MOD_SHIFT, MOD_WIN,
@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
 /// 热键 ID
 pub const HK_PICK: i32 = 1;
 pub const HK_TOGGLE: i32 = 2;
+pub const HK_TRANSLATE: i32 = 3;
 
 pub const WM_HK: u32 = WM_HOTKEY;
 
@@ -120,10 +121,33 @@ pub fn unregister(hwnd: HWND) {
     unsafe {
         let _ = UnregisterHotKey(hwnd, HK_PICK);
         let _ = UnregisterHotKey(hwnd, HK_TOGGLE);
+        let _ = UnregisterHotKey(hwnd, HK_TRANSLATE);
     }
 }
 
-/// 从 WM_HOTKEY 的 lParam 里取热键 ID
-pub fn hotkey_id(lparam: LPARAM) -> i32 {
-    (lparam.0 & 0xFFFF) as i32
+/// 从 WM_HOTKEY 的 wParam 里取热键 ID（注意：Win32 中 wParam 是注册 ID，lParam 才是修饰键与虚拟键码）。
+pub fn hotkey_id(wparam: WPARAM) -> i32 {
+    wparam.0 as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_id_reads_wparam_id_not_modifiers() {
+        assert_eq!(hotkey_id(WPARAM(HK_PICK as usize)), HK_PICK);
+        assert_eq!(hotkey_id(WPARAM(HK_TOGGLE as usize)), HK_TOGGLE);
+        assert_eq!(hotkey_id(WPARAM(HK_TRANSLATE as usize)), HK_TRANSLATE);
+    }
+
+    #[test]
+    fn parse_handles_alt_t_and_alt_shift_q() {
+        let (m, vk) = parse_public("Alt+T").unwrap();
+        assert!(m.contains(MOD_ALT) && m.contains(MOD_NOREPEAT));
+        assert_eq!(vk, b'T' as u32);
+        let (m2, vk2) = parse_public("Alt+Shift+Q").unwrap();
+        assert!(m2.contains(MOD_ALT) && m2.contains(MOD_SHIFT) && m2.contains(MOD_NOREPEAT));
+        assert_eq!(vk2, b'Q' as u32);
+    }
 }

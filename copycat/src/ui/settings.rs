@@ -19,11 +19,13 @@ pub fn cfg_json(c: &Config) -> Value {
     json!({
         "hotkey_pick": c.hotkey_pick,
         "hotkey_toggle": c.hotkey_toggle,
+        "hotkey_translate": c.hotkey_translate,
         "engine": c.engine,
         "uia_first": c.uia_first,
         "upscale": ((c.upscale as f64) * 100.0).round() / 100.0,
         "ai_base_url": c.ai_base_url,
         "ai_model": c.ai_model,
+        "translate_model": c.translate_model,
         "ai_api_key": c.ai_api_key,
         "ai_fallback_score": ((c.ai_fallback_score as f64) * 100.0).round() / 100.0,
         "show_toast": c.show_toast,
@@ -69,6 +71,11 @@ pub fn save_from_cfg(g: &Value) -> Config {
                 c.hotkey_toggle = t;
             }
         }
+        if let Some(tr) = s("hotkey_translate") {
+            if !tr.is_empty() {
+                c.hotkey_translate = tr;
+            }
+        }
         c.engine = match g.get("engine").and_then(|x| x.as_str()) {
             Some("win") => "win".to_string(),
             _ => "paddle".to_string(),
@@ -84,6 +91,9 @@ pub fn save_from_cfg(g: &Value) -> Config {
         }
         if let Some(m) = s("ai_model") {
             c.ai_model = m;
+        }
+        if let Some(tm) = s("translate_model") {
+            c.translate_model = tm;
         }
         if let Some(k) = s("ai_api_key") {
             c.ai_api_key = k;

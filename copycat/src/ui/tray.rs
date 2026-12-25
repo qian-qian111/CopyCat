@@ -22,6 +22,8 @@ pub const ID_ABOUT: usize = 1004;
 pub const ID_EXIT: usize = 1005;
 pub const ID_SETTINGS: usize = 1008;
 pub const ID_MAINWIN: usize = 1009;
+pub const ID_TRANSLATE_PICK: usize = 1010;
+pub const ID_TRANSLATE_CLOSE: usize = 1011;
 
 static mut NID: Option<NOTIFYICONDATAW> = None;
 
@@ -148,6 +150,20 @@ pub fn popup_menu(hwnd: HWND, paused: bool) -> Option<usize> {
             ID_PICK,
             PCWSTR(wide("✂ 立即取字（框选）").as_ptr()),
         );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TRANSLATE_PICK,
+            PCWSTR(wide("译 图内翻译（原位覆盖）").as_ptr()),
+        );
+        if crate::ui::translate_overlay::is_visible() {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_TRANSLATE_CLOSE,
+                PCWSTR(wide("✕ 关闭译文覆盖层").as_ptr()),
+            );
+        }
         let toggle_label = if paused {
             "▶ 恢复取字"
         } else {

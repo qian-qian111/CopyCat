@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const MSG_TOAST_SHOW: u32 = WM_APP + 90;
+const MSG_TOAST_HIDE: u32 = WM_APP + 91;
 const TIMER_HIDE: usize = 1;
 
 struct ToastState {
@@ -72,6 +73,11 @@ unsafe extern "system" fn toast_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let _ = InvalidateRect(hwnd, None, BOOL(1));
             let _ = UpdateWindow(hwnd);
             let _ = SetTimer(hwnd, TIMER_HIDE, hold_ms, None);
+            LRESULT(0)
+        }
+        MSG_TOAST_HIDE => {
+            let _ = KillTimer(hwnd, TIMER_HIDE);
+            let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -195,5 +201,15 @@ pub fn show(msg: &str, ok: bool, anchor_x: i32, anchor_y: i32, hold_ms: u32) {
     }
     unsafe {
         let _ = PostMessageW(HWND(h_val as *mut _), MSG_TOAST_SHOW, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 立即隐藏提示气泡（线程安全）。
+pub fn hide() {
+    let h_val = H_TOAST.load(Ordering::SeqCst);
+    if h_val != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(h_val as *mut _), MSG_TOAST_HIDE, WPARAM(0), LPARAM(0));
+        }
     }
 }

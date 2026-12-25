@@ -43,6 +43,7 @@ pub fn state_json() -> String {
         "theme": c.theme,
         "portable": config::is_portable_mode(),
         "hotkey_pick": c.hotkey_pick,
+        "hotkey_translate": c.hotkey_translate,
         "ai_configured": !c.ai_api_key.trim().is_empty(),
         "concat_mode": c.concat_mode,
         "concat_len": crate::app::concat_len(),

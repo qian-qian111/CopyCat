@@ -5,5 +5,6 @@ pub mod ipc;
 pub mod mainwin;
 pub mod settings;
 pub mod toast;
+pub mod translate_overlay;
 pub mod tray;
 pub mod webview;

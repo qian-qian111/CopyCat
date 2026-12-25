@@ -228,6 +228,97 @@ pub fn warmup() -> Result<(), String> {
     Ok(())
 }
 
+/// 单片识别目标最大宽度（超过则按空白列智能切段，防止 2K/4K 全宽长英文行被压扁丢字）
+const SPLIT_REC_WIDTH: usize = 1400;
+
+/// 将超宽文本行裁剪图在接近 `seg_src_w` 处寻找最干净的空白列（避开文字墨迹），切分成多段识别。
+fn split_wide_crop_ranges(rgb: &[u8], w: usize, h: usize, max_seg_src_w: usize) -> Vec<(usize, usize)> {
+    if w <= max_seg_src_w || max_seg_src_w < 32 || h == 0 {
+        return vec![(0, w)];
+    }
+    // 估算背景亮度（取上下边缘中位抽样灰度）
+    let mut bg_samples = Vec::new();
+    let step_x = (w / 32).max(1);
+    let mut sx = 0usize;
+    while sx < w {
+        for &sy in &[0usize, h - 1] {
+            let i = (sy * w + sx) * 3;
+            if i + 2 < rgb.len() {
+                let lum = (rgb[i] as u32 * 299 + rgb[i + 1] as u32 * 587 + rgb[i + 2] as u32 * 114) / 1000;
+                bg_samples.push(lum as u8);
+            }
+        }
+        sx += step_x;
+    }
+    bg_samples.sort_unstable();
+    let bg_lum = bg_samples.get(bg_samples.len() / 2).copied().unwrap_or(255) as i32;
+
+    // 统计每一列与背景差异较大的“墨迹像素”数量
+    let mut col_ink = vec![0u32; w];
+    for y in 0..h {
+        let row = y * w * 3;
+        for x in 0..w {
+            let i = row + x * 3;
+            let lum = (rgb[i] as i32 * 299 + rgb[i + 1] as i32 * 587 + rgb[i + 2] as i32 * 114) / 1000;
+            if (lum - bg_lum).abs() > 28 {
+                col_ink[x] += 1;
+            }
+        }
+    }
+
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let search_win = (max_seg_src_w / 5).max(24);
+    while w - start > max_seg_src_w {
+        let target = start + max_seg_src_w;
+        let lo = target.saturating_sub(search_win).max(start + max_seg_src_w / 2);
+        let hi = (target + 16).min(w.saturating_sub(16));
+        let mut best_x = target.min(w);
+        let mut best_score = u32::MAX;
+        if lo < hi {
+            // 优先选连续 3 列墨迹最少的空白谷底（避免劈开单个字母）
+            for x in lo..hi {
+                let score = col_ink[x.saturating_sub(1)] + col_ink[x] + col_ink[(x + 1).min(w - 1)];
+                if score < best_score {
+                    best_score = score;
+                    best_x = x;
+                }
+            }
+        }
+        if best_x <= start + 8 {
+            best_x = target.min(w);
+        }
+        ranges.push((start, best_x));
+        start = best_x;
+    }
+    if start < w {
+        ranges.push((start, w));
+    }
+    ranges
+}
+
+/// 拼接超宽行分段识别结果：英文/数字边界自动补空格。
+fn join_segment_texts(parts: &[String]) -> String {
+    let mut out = String::new();
+    for p in parts {
+        let t = p.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let prev = out.chars().last().unwrap_or(' ');
+            let next = t.chars().next().unwrap_or(' ');
+            if (prev.is_ascii_alphanumeric() || ",.;:!?)]}".contains(prev))
+                && (next.is_ascii_alphanumeric() || "([{\"'".contains(next))
+            {
+                out.push(' ');
+            }
+        }
+        out.push_str(t);
+    }
+    out
+}
+
 /// 执行纯 OCR 检测与识别（不做业务后处理），返回原始行及统计信息供 `pipeline` 评估与后处理。
 pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
     if frame.width <= 0 || frame.height <= 0 {
@@ -283,11 +374,16 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
     let total_boxes = det_res.boxes.len();
 
     // 4) 裁剪（倾斜 8°~45° 旋转矫正 / 竖排逆时针 90°）并缩放到 REC_HEIGHT=48
+    //    对超宽全屏文本行（如 2K/4K 下的 arXiv Abstract，缩放到高 48 后超过 SPLIT_REC_WIDTH），
+    //    按空白列智能分段识别，避免强行压扁到 MAX_REC_WIDTH 导致整行乱码被低置信过滤丢弃！
     struct CropItem {
-        orig_box: [f32; 4],
+        line_idx: usize,
+        seg_idx: usize,
         nw: usize,
         rgb48: Vec<u8>,
     }
+    let mut line_boxes: Vec<[f32; 4]> = Vec::with_capacity(det_res.boxes.len());
+    let mut line_seg_counts: Vec<usize> = Vec::with_capacity(det_res.boxes.len());
     let mut crops: Vec<CropItem> = Vec::with_capacity(det_res.boxes.len());
     let pad = 2.0f32;
     let inv_scale = 1.0 / scale;
@@ -317,20 +413,45 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
         }
         // 剥离边缘表格分隔线并收紧过厚垂直空白（保持 >=16% 墨迹边距），提升 } / 表格短词识别率
         let (refined_rgb, rcw, rch) = img::refine_crop_rgb(&crop_rgb, cw, ch);
-        let nw = (((rcw as f32 * REC_HEIGHT as f32) / rch as f32).round() as usize)
-            .clamp(1, MAX_REC_WIDTH);
-        let rgb48 = img::resize_rgb_adaptive(&refined_rgb, rcw, rch, nw, REC_HEIGHT);
+        let ideal_w = ((rcw as f32 * REC_HEIGHT as f32) / rch as f32).round() as usize;
+        let ranges = if ideal_w > MAX_REC_WIDTH {
+            let max_src_w = ((rch as f32 * SPLIT_REC_WIDTH as f32) / REC_HEIGHT as f32)
+                .round()
+                .max(64.0) as usize;
+            split_wide_crop_ranges(&refined_rgb, rcw, rch, max_src_w)
+        } else {
+            vec![(0, rcw)]
+        };
 
         // 映射回原始截图坐标（减去留白边框与缩放系数）
         let ox1 = ((x1p as f32 - bp) * inv_scale).clamp(0.0, orig_w as f32);
         let oy1 = ((y1p as f32 - bp) * inv_scale).clamp(0.0, orig_h as f32);
         let ox2 = ((x2p as f32 - bp) * inv_scale).clamp(0.0, orig_w as f32);
         let oy2 = ((y2p as f32 - bp) * inv_scale).clamp(0.0, orig_h as f32);
-        crops.push(CropItem {
-            orig_box: [ox1, oy1, ox2, oy2],
-            nw,
-            rgb48,
-        });
+        let line_idx = line_boxes.len();
+        line_boxes.push([ox1, oy1, ox2, oy2]);
+        line_seg_counts.push(ranges.len());
+
+        for (seg_idx, (sx0, sx1)) in ranges.into_iter().enumerate() {
+            let sw_seg = sx1.saturating_sub(sx0);
+            if sw_seg < 2 {
+                continue;
+            }
+            let (seg_rgb, scw, sch) = if sx0 == 0 && sx1 == rcw {
+                (refined_rgb.clone(), rcw, rch)
+            } else {
+                img::crop_rgb_rect(&refined_rgb, rcw, rch, sx0, 0, sx1, rch)
+            };
+            let nw = (((scw as f32 * REC_HEIGHT as f32) / sch as f32).round() as usize)
+                .clamp(1, MAX_REC_WIDTH);
+            let rgb48 = img::resize_rgb_adaptive(&seg_rgb, scw, sch, nw, REC_HEIGHT);
+            crops.push(CropItem {
+                line_idx,
+                seg_idx,
+                nw,
+                rgb48,
+            });
+        }
     }
     if crops.is_empty() {
         return Ok(RawOcrOutput {
@@ -407,41 +528,69 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
         }
     }
 
-    // 6) 分层置信度过滤：保留有效行，同时统计因低置信度被过滤的框数与字符级低置信占比供上层评估 AI 回退
+    // 6) 合并超宽行分段结果并按分层置信度过滤
+    let mut seg_buckets: Vec<Vec<(usize, String, f32, usize)>> = vec![Vec::new(); line_boxes.len()];
+    for (ci, c) in crops.iter().enumerate() {
+        if let Some((text, conf, low_chars)) = results[ci].take() {
+            seg_buckets[c.line_idx].push((c.seg_idx, text, conf, low_chars));
+        }
+    }
+    let _ = line_seg_counts;
+
     let mut lines = Vec::new();
     let mut dropped_low_conf = 0usize;
     let mut total_chars = 0usize;
     let mut total_low_chars = 0usize;
     let mut min_line_conf = 1.0f32;
-    for (ci, c) in crops.iter().enumerate() {
-        if let Some((text, conf, low_chars)) = results[ci].take() {
-            if text.trim().is_empty() || rec::is_garbage(&text) {
-                continue;
-            }
-            let threshold = if rec::is_kept_single_symbol(&text) {
-                MIN_CONF_SYMBOL
-            } else {
-                MIN_CONF
-            };
-            if conf < threshold {
-                dropped_low_conf += 1;
-                continue;
-            }
-            let rconf = (conf * 1000.0).round() / 1000.0;
-            total_chars += text.chars().count();
-            total_low_chars += low_chars;
-            if !(rec::is_kept_single_symbol(&text)) && rconf < min_line_conf {
-                min_line_conf = rconf;
-            }
-            lines.push(PLine {
-                text,
-                left: c.orig_box[0],
-                top: c.orig_box[1],
-                right: c.orig_box[2],
-                bottom: c.orig_box[3],
-                conf: rconf,
-            });
+    for (li, mut segs) in seg_buckets.into_iter().enumerate() {
+        if segs.is_empty() {
+            continue;
         }
+        segs.sort_by_key(|s| s.0);
+        let mut parts: Vec<String> = Vec::new();
+        let mut w_sum = 0usize;
+        let mut conf_sum = 0.0f32;
+        let mut low_chars = 0usize;
+        for (_, txt, cf, lc) in segs {
+            let trimmed = txt.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let clen = trimmed.chars().count();
+            w_sum += clen;
+            conf_sum += cf * clen as f32;
+            low_chars += lc;
+            parts.push(trimmed.to_string());
+        }
+        let text = join_segment_texts(&parts);
+        let conf = if w_sum > 0 { conf_sum / w_sum as f32 } else { 0.0 };
+        if text.trim().is_empty() || rec::is_garbage(&text) {
+            continue;
+        }
+        let threshold = if rec::is_kept_single_symbol(&text) {
+            MIN_CONF_SYMBOL
+        } else {
+            MIN_CONF
+        };
+        if conf < threshold {
+            dropped_low_conf += 1;
+            continue;
+        }
+        let rconf = (conf * 1000.0).round() / 1000.0;
+        total_chars += text.chars().count();
+        total_low_chars += low_chars;
+        if !rec::is_kept_single_symbol(&text) && rconf < min_line_conf {
+            min_line_conf = rconf;
+        }
+        let ob = line_boxes[li];
+        lines.push(PLine {
+            text,
+            left: ob[0],
+            top: ob[1],
+            right: ob[2],
+            bottom: ob[3],
+            conf: rconf,
+        });
     }
     let low_char_ratio = if total_chars > 0 {
         total_low_chars as f32 / total_chars as f32
@@ -511,6 +660,35 @@ mod tests {
             height: h as i32,
             bgra,
         }
+    }
+
+    #[test]
+    fn splits_ultra_wide_line_at_whitespace_valley() {
+        let (w, h) = (1200usize, 20usize);
+        let mut rgb = vec![255u8; w * h * 3];
+        // 在 x=400..430 放空白谷底，其余模拟深色字笔画
+        for y in 4..16 {
+            for x in 0..w {
+                if (400..430).contains(&x) || (810..840).contains(&x) {
+                    continue;
+                }
+                if x % 5 != 0 {
+                    let i = (y * w + x) * 3;
+                    rgb[i] = 20;
+                    rgb[i + 1] = 20;
+                    rgb[i + 2] = 20;
+                }
+            }
+        }
+        let ranges = split_wide_crop_ranges(&rgb, w, h, 420);
+        assert!(ranges.len() >= 3);
+        let cut1 = ranges[0].1;
+        assert!((400..430).contains(&cut1), "cut1={cut1} should hit whitespace valley");
+        assert_eq!(ranges.last().unwrap().1, w);
+        assert_eq!(
+            join_segment_texts(&["The dominant sequence".into(), "transduction models.".into()]),
+            "The dominant sequence transduction models."
+        );
     }
 
     /// 回归对比测试（默认忽略，手动运行）：

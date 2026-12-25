@@ -37,6 +37,16 @@ static RES_H: AtomicI32 = AtomicI32::new(0);
 
 /// 0=无 1=完成 2=取消
 static EVENT: AtomicI32 = AtomicI32::new(0);
+/// 0=普通取字复制 1=图内原位翻译（不写剪贴板）
+static PICK_MODE: AtomicI32 = AtomicI32::new(0);
+
+pub fn set_pick_mode_translate(on: bool) {
+    PICK_MODE.store(if on { 1 } else { 0 }, Ordering::SeqCst);
+}
+
+pub fn take_pick_mode_translate() -> bool {
+    PICK_MODE.swap(0, Ordering::SeqCst) == 1
+}
 
 fn norm(sx: i32, sy: i32, cx: i32, cy: i32) -> (i32, i32, i32, i32) {
     (

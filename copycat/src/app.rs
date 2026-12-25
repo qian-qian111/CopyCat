@@ -2,9 +2,10 @@
 //! 取字识别与后处理逻辑见 `pipeline.rs`。
 
 use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -16,7 +17,7 @@ use crate::core::{config, history, log};
 use crate::input::{hook, hotkey, rawinput};
 use crate::ocr::{paddle, winocr};
 use crate::pipeline;
-use crate::ui::{mainwin, toast, tray};
+use crate::ui::{mainwin, toast, translate_overlay, tray};
 
 const MIN_AREA: i32 = 6;
 
@@ -34,6 +35,10 @@ static RECT_Y: AtomicI32 = AtomicI32::new(0);
 static RECT_W: AtomicI32 = AtomicI32::new(0);
 static RECT_H: AtomicI32 = AtomicI32::new(0);
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRANS_SOURCE: Mutex<(isize, RECT)> = Mutex::new((
+    0,
+    RECT { left: 0, top: 0, right: 0, bottom: 0 },
+));
 
 pub fn post_pick_done() {
     let h = MAIN_HWND.load(Ordering::SeqCst);
@@ -69,7 +74,22 @@ pub fn start_pick() {
         toast::show("取字已暂停，托盘菜单可恢复", false, x, y, 1400);
         return;
     }
+    overlay::set_pick_mode_translate(false);
     log::log("start_hotkey_pick");
+    overlay::begin_interactive();
+}
+
+/// 供热键 `Alt+T` 及托盘「图内翻译（原位覆盖）」调用（不覆盖剪贴板）
+pub fn start_translate_pick() {
+    if translate_overlay::is_visible() {
+        translate_overlay::hide();
+    }
+    let src = translate_overlay::capture_source_window();
+    if let Ok(mut g) = TRANS_SOURCE.lock() {
+        *g = src;
+    }
+    overlay::set_pick_mode_translate(true);
+    log::log(&format!("start_translate_pick src_hwnd={}", src.0));
     overlay::begin_interactive();
 }
 
@@ -92,11 +112,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         hotkey::WM_HK => {
-            let id = hotkey::hotkey_id(lp);
-            log::log(&format!("hotkey id={id}"));
+            let id = hotkey::hotkey_id(wp);
+            log::log(&format!("hotkey id={id} (raw_lp=0x{:x})", lp.0));
             match id {
                 hotkey::HK_PICK => start_pick(),
                 hotkey::HK_TOGGLE => handle_command(hwnd, tray::ID_TOGGLE),
+                hotkey::HK_TRANSLATE => start_translate_pick(),
                 _ => {}
             }
             LRESULT(0)
@@ -120,12 +141,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         MSG_PICK_DONE => {
             let ev = overlay::take_event();
+            let for_translate = overlay::take_pick_mode_translate();
             overlay::end();
             if ev == 1 {
                 let (x, y, w, h) = overlay::take_rect();
-                log::log(&format!("pick done rect=({x},{y},{w},{h})"));
+                log::log(&format!(
+                    "pick done rect=({x},{y},{w},{h}) translate={for_translate}"
+                ));
                 if w >= MIN_AREA && h >= MIN_AREA {
-                    pipeline::spawn_ocr(x, y, w, h);
+                    if for_translate {
+                        let (src_hwnd, src_rect) = TRANS_SOURCE
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or((0, RECT::default()));
+                        pipeline::spawn_translate_overlay(x, y, w, h, src_hwnd, src_rect);
+                    } else {
+                        pipeline::spawn_ocr(x, y, w, h);
+                    }
                 }
             } else if ev == 2 {
                 log::log("pick cancelled");
@@ -141,6 +173,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DESTROY => {
+            translate_overlay::hide();
             tray::remove();
             hook::uninstall_hook();
             hotkey::unregister(hwnd);
@@ -159,6 +192,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 fn handle_command(hwnd: HWND, cmd: usize) {
     match cmd {
         tray::ID_PICK => start_pick(),
+        tray::ID_TRANSLATE_PICK => start_translate_pick(),
+        tray::ID_TRANSLATE_CLOSE => translate_overlay::hide(),
         tray::ID_TOGGLE => {
             let c = config::update(|c| c.paused = !c.paused);
             hook::ENABLED.store(!c.paused, Ordering::Relaxed);
@@ -191,6 +226,7 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                      普通右键（不按 Alt）完全不受影响。\n\n\
                      【备用热键】\n\
                      {} = 弹出框选遮罩，然后左键拖框\n\
+                     {} = 图内翻译（原位贴纸覆盖，不碰剪贴板）\n\
                      {} = 暂停 / 恢复\n\
                      按 Esc 可取消。\n\n\
                      【取字方式】\n\
@@ -200,6 +236,7 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                      配置文件：{}\n\
                      系统 OCR 语言：{}",
                     c.hotkey_pick,
+                    c.hotkey_translate,
                     c.hotkey_toggle,
                     paddle::backend_name(),
                     c.history_limit,
@@ -237,9 +274,20 @@ fn reload_config(hwnd: HWND) {
             .is_ok()
         })
         .unwrap_or(false);
+    let trans_ok = hotkey::parse_public(&c.hotkey_translate)
+        .map(|(m, v)| unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
+                hwnd,
+                hotkey::HK_TRANSLATE,
+                m,
+                v,
+            )
+            .is_ok()
+        })
+        .unwrap_or(false);
     log::log(&format!(
-        "hotkeys re-registered: pick={pick_spec:?} toggle={toggle_ok} ({})",
-        c.hotkey_toggle
+        "hotkeys re-registered: pick={pick_spec:?} toggle={toggle_ok} ({}) translate={trans_ok} ({})",
+        c.hotkey_toggle, c.hotkey_translate
     ));
     mainwin::notify_changed();
     let (x, y) = hook::cursor_pos();
@@ -313,6 +361,7 @@ pub fn run() {
 
         overlay::init(hinst.0 as isize);
         toast::init(hinst.0 as isize);
+        translate_overlay::init(hinst.0 as isize);
         tray::add(hwnd);
 
         let pick_spec = match hotkey::register_pick_with_fallback(hwnd, &c.hotkey_pick) {
@@ -340,6 +389,21 @@ pub fn run() {
         } else {
             log::log(&format!("toggle hotkey invalid: {}", c.hotkey_toggle));
         }
+        if let Some((m, v)) = hotkey::parse_public(&c.hotkey_translate) {
+            let trans_ok = windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
+                hwnd,
+                hotkey::HK_TRANSLATE,
+                m,
+                v,
+            )
+            .is_ok();
+            log::log(&format!(
+                "translate hotkey ({}) registered = {trans_ok}",
+                c.hotkey_translate
+            ));
+        } else {
+            log::log(&format!("translate hotkey invalid: {}", c.hotkey_translate));
+        }
 
         let raw_ok = rawinput::register(hwnd);
         log::log(&format!("rawinput registered = {raw_ok}"));
@@ -365,9 +429,14 @@ pub fn run() {
         std::thread::spawn(move || {
             log::log("polling worker started");
             let mut last_move: (i32, i32, i32, i32) = (-1, -1, -1, -1);
+            let mut ticks: u32 = 0;
 
             loop {
                 hook::tick();
+                ticks = ticks.wrapping_add(1);
+                if ticks % 3 == 0 {
+                    translate_overlay::poll_auto_hide();
+                }
                 match hook::take() {
                     hook::Ev::None => {}
                     hook::Ev::Start => {

@@ -7,11 +7,14 @@
   - models/ (ch_PP-OCRv5_det_mobile.onnx, ch_PP-OCRv5_rec_mobile.onnx, ppocrv5_keys.txt)
   - 使用说明.md
 """
+import argparse
+import datetime
 import gzip
 import hashlib
 import io
 import os
 import shutil
+import subprocess
 import struct
 import tarfile
 
@@ -83,7 +86,62 @@ def write_sfx(stub_path, out_path, payload, raw_size, sha):
     return os.path.getsize(out_path)
 
 
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as rf:
+        for chunk in iter(lambda: rf.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_short_head(repo_dir):
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", repo_dir, "rev-parse", "--short", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return out.strip()
+    except Exception:
+        return "unknown"
+
+
+def archive_version(version, portable_src, setup_src, payload_sha_hex, summary):
+    # 存到工作区旁的 CopyCat-Archives/<version>/，绝不覆盖旧版，也不把 EXE 提交进 Git 历史
+    if os.path.basename(WS).lower() == "copycat-github":
+        arch_root = os.path.join(os.path.dirname(WS), "CopyCat-Archives")
+    else:
+        arch_root = os.path.join(WS, "CopyCat-Archives")
+    ver_dir = os.path.join(arch_root, version)
+    os.makedirs(ver_dir, exist_ok=True)
+    p_dst = os.path.join(ver_dir, "CopyCat-Portable.exe")
+    s_dst = os.path.join(ver_dir, "CopyCat-Setup.exe")
+    shutil.copy2(portable_src, p_dst)
+    shutil.copy2(setup_src, s_dst)
+    p_sha = sha256_file(p_dst)
+    s_sha = sha256_file(s_dst)
+    with open(os.path.join(ver_dir, "SHA256SUMS.txt"), "w", encoding="utf-8") as wf:
+        wf.write(f"{p_sha}  CopyCat-Portable.exe\n")
+        wf.write(f"{s_sha}  CopyCat-Setup.exe\n")
+        wf.write(f"{payload_sha_hex}  payload (CCPAYL2)\n")
+    with open(os.path.join(ver_dir, "VERSION.txt"), "w", encoding="utf-8") as wf:
+        wf.write(f"version: {version}\n")
+        wf.write(f"date: {datetime.date.today().isoformat()}\n")
+        wf.write(f"git_head: {git_short_head(ROOT)}\n")
+        wf.write(f"portable_size: {os.path.getsize(p_dst)}\n")
+        wf.write(f"setup_size: {os.path.getsize(s_dst)}\n")
+        if summary:
+            wf.write(f"summary: {summary}\n")
+    print(f"Archived     : {ver_dir}")
+
+
 def main():
+    ap = argparse.ArgumentParser(description="Build CopyCat single-file portable & setup packages")
+    ap.add_argument("--version", help="Archive build artifacts under CopyCat-Archives/<version>/")
+    ap.add_argument("--summary", default="", help="Optional short summary written to VERSION.txt")
+    ap.add_argument("--no-desktop", action="store_true", help="Do not copy outputs to Desktop")
+    args = ap.parse_args()
+
     os.makedirs(DIST, exist_ok=True)
     shutil.copy2(COPYCAT_EXE, os.path.join(DIST, "CopyCat.exe"))
 
@@ -94,15 +152,19 @@ def main():
     print(f"SHA-256      : {sha.hex()}")
 
     portable_out = os.path.join(DIST, "CopyCat-便携版.exe")
+    portable_en = os.path.join(DIST, "CopyCat-Portable.exe")
     setup_out = os.path.join(DIST, "CopyCat-Setup.exe")
     p_sz = write_sfx(LAUNCHER_EXE, portable_out, payload, raw_size, sha)
+    shutil.copy2(portable_out, portable_en)
     s_sz = write_sfx(INSTALLER_EXE, setup_out, payload, raw_size, sha)
-    print(f"Portable exe : {p_sz:,} bytes ({p_sz / 1024 / 1024:.2f} MiB) -> {portable_out}")
+    print(f"Portable exe : {p_sz:,} bytes ({p_sz / 1024 / 1024:.2f} MiB) -> {portable_en}")
     print(f"Setup exe    : {s_sz:,} bytes ({s_sz / 1024 / 1024:.2f} MiB) -> {setup_out}")
 
-    if os.path.isdir(DESKTOP):
-        # 两个产物都要同步到桌面（之前只拷了便携版，导致桌面 Setup 还是旧包）
-        for name in ("CopyCat-便携版.exe", "CopyCat-Setup.exe"):
+    if args.version:
+        archive_version(args.version, portable_en, setup_out, sha.hex(), args.summary)
+
+    if not args.no_desktop and os.path.isdir(DESKTOP):
+        for name in ("CopyCat-便携版.exe", "CopyCat-Portable.exe", "CopyCat-Setup.exe"):
             shutil.copy2(os.path.join(DIST, name), os.path.join(DESKTOP, name))
             print(f"Deployed     : {os.path.join(DESKTOP, name)}")
 

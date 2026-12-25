@@ -248,6 +248,10 @@
               <input type="text" id="hotkey_toggle" placeholder="Alt+W">
             </div>
             <div class="field">
+              <label>图内翻译热键 <span class="hint">（不碰剪贴板）</span></label>
+              <input type="text" id="hotkey_translate" placeholder="Alt+T">
+            </div>
+            <div class="field">
               <label>后处理场景</label>
               <select id="post_mode">
                 <option value="general">通用（保守，默认）</option>
@@ -314,13 +318,17 @@
               </div>
             </div>
             <div class="field" style="grid-column: 1 / -1">
-              <label>模型</label>
+              <label>视觉识别模型</label>
               <div class="row-inline">
                 <input class="grow" type="text" id="ai_model" list="modelList" placeholder="glm-4v-flash">
                 <datalist id="modelList"></datalist>
                 <button class="btn small" id="fetchBtn" type="button">拉取模型</button>
                 <button class="btn small" id="testBtn" type="button">测试连接</button>
               </div>
+            </div>
+            <div class="field" style="grid-column: 1 / -1">
+              <label>翻译专用模型 <span class="hint">（可选 · 留空沿用上方；智谱建议填 glm-4-flash，速度提升 3~5 倍）</span></label>
+              <input type="text" id="translate_model" list="modelList" placeholder="留空沿用上方模型，如 glm-4-flash / qwen-turbo">
             </div>
           </div>
           <div class="status" id="aiStatus">先填好接口地址和 API Key，点「拉取模型」后再「测试连接」。</div>
