@@ -470,6 +470,8 @@
     $('ai_api_key').value = c.ai_api_key || '';
     $('ai_model').value = c.ai_model || '';
     $('translate_model').value = c.translate_model || '';
+    $('auto_translate').checked = !!c.auto_translate;
+    $('auto_translate_delay_ms').value = c.auto_translate_delay_ms || 900;
     $('ai_fallback_score').value = c.ai_fallback_score;
     $('show_toast').checked = !!c.show_toast;
     $('merge_lines').checked = !!c.merge_lines;
@@ -574,6 +576,8 @@
       ai_api_key: $('ai_api_key').value.trim(),
       ai_model: $('ai_model').value.trim(),
       translate_model: $('translate_model').value.trim(),
+      auto_translate: $('auto_translate').checked,
+      auto_translate_delay_ms: parseInt($('auto_translate_delay_ms').value, 10) || 900,
       ai_fallback_score: numOr($('ai_fallback_score').value, 0.85),
       show_toast: $('show_toast').checked,
       merge_lines: $('merge_lines').checked,
@@ -593,6 +597,8 @@
     if (cfg.ai_fallback_score > 1) cfg.ai_fallback_score = 1;
     if (cfg.history_limit < 1) cfg.history_limit = 1;
     if (cfg.history_limit > 50) cfg.history_limit = 50;
+    if (cfg.auto_translate_delay_ms < 400) cfg.auto_translate_delay_ms = 400;
+    if (cfg.auto_translate_delay_ms > 3000) cfg.auto_translate_delay_ms = 3000;
     setStatus('正在保存…', null);
     send({cmd:'save', cfg: cfg});
   });

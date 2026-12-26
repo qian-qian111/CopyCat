@@ -404,6 +404,55 @@ pub fn virtual_screen() -> (i32, i32, i32, i32) {
     }
 }
 
+/// 计算 8×8 灰度均值指纹（供自动翻译防抖判断画面是否真正滚动变化，耗时 < 0.1ms）。
+pub fn frame_fingerprint(f: &Frame) -> Option<[u8; 64]> {
+    let expected = checked_bgra_len(f.width, f.height)?;
+    if f.bgra.len() < expected {
+        return None;
+    }
+    let w = f.width as usize;
+    let h = f.height as usize;
+    let mut fp = [0u8; 64];
+    for gy in 0..8 {
+        let y0 = gy * h / 8;
+        let y1 = ((gy + 1) * h / 8).max(y0 + 1).min(h);
+        let sy_step = ((y1 - y0) / 4).max(1);
+        for gx in 0..8 {
+            let x0 = gx * w / 8;
+            let x1 = ((gx + 1) * w / 8).max(x0 + 1).min(w);
+            let sx_step = ((x1 - x0) / 4).max(1);
+            let mut sum = 0u32;
+            let mut cnt = 0u32;
+            let mut y = y0;
+            while y < y1 {
+                let mut x = x0;
+                while x < x1 {
+                    let i = (y * w + x) * 4;
+                    let lum = (f.bgra[i + 2] as u32 * 299
+                        + f.bgra[i + 1] as u32 * 587
+                        + f.bgra[i] as u32 * 114)
+                        / 1000;
+                    sum += lum;
+                    cnt += 1;
+                    x += sx_step;
+                }
+                y += sy_step;
+            }
+            fp[gy * 8 + gx] = if cnt > 0 { (sum / cnt) as u8 } else { 0 };
+        }
+    }
+    Some(fp)
+}
+
+/// 统计两幅 8×8 指纹间差异显著的格子数（单格亮度差 ≥ 6）。
+/// 返回值 ≥ 4 可视作内容真正发生变化（忽略光标闪烁与亚像素抗锯齿抖动）。
+pub fn fingerprint_changed_cells(a: &[u8; 64], b: &[u8; 64]) -> usize {
+    a.iter()
+        .zip(b.iter())
+        .filter(|(&x, &y)| x.abs_diff(y) >= 6)
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +464,31 @@ mod tests {
         assert_eq!(checked_bgra_len(i32::MAX, 2), None);
         assert_eq!(checked_bgra_len(8000, 6000), None);
         assert_eq!(checked_bgra_len(1920, 1080), Some(1920 * 1080 * 4));
+    }
+
+    #[test]
+    fn frame_fingerprint_detects_real_scroll_and_ignores_tiny_jitter() {
+        let mk = |fill: u8, mark_rows: std::ops::Range<usize>| {
+            let (w, h) = (160i32, 160i32);
+            let mut bgra = vec![fill; (w * h * 4) as usize];
+            for y in mark_rows {
+                for x in 0..w as usize {
+                    let i = (y * w as usize + x) * 4;
+                    bgra[i] = 20;
+                    bgra[i + 1] = 20;
+                    bgra[i + 2] = 20;
+                    bgra[i + 3] = 255;
+                }
+            }
+            Frame { width: w, height: h, bgra }
+        };
+        let f1 = mk(245, 10..40);
+        let f2_jitter = mk(243, 10..40);
+        let f3_scrolled = mk(245, 90..120);
+        let fp1 = frame_fingerprint(&f1).unwrap();
+        let fp2 = frame_fingerprint(&f2_jitter).unwrap();
+        let fp3 = frame_fingerprint(&f3_scrolled).unwrap();
+        assert!(fingerprint_changed_cells(&fp1, &fp2) < 4);
+        assert!(fingerprint_changed_cells(&fp1, &fp3) >= 4);
     }
 }

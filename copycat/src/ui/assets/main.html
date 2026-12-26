@@ -327,8 +327,19 @@
               </div>
             </div>
             <div class="field" style="grid-column: 1 / -1">
-              <label>翻译专用模型 <span class="hint">（可选 · 留空沿用上方；智谱建议填 glm-4-flash，速度提升 3~5 倍）</span></label>
-              <input type="text" id="translate_model" list="modelList" placeholder="留空沿用上方模型，如 glm-4-flash / qwen-turbo">
+              <label>翻译专用模型 <span class="hint">（可选 · 留空沿用上方默认视觉模型；也可指定 qwen-turbo / glm-4-flash 等纯文本模型）</span></label>
+              <input type="text" id="translate_model" list="modelList" placeholder="留空沿用上方模型，如 glm-4v-flash / qwen-turbo">
+            </div>
+            <div class="field">
+              <label>自动翻译防抖等待 <span class="hint">（毫秒，400~3000）</span></label>
+              <input type="number" id="auto_translate_delay_ms" step="100" min="400" max="3000" style="width:120px">
+            </div>
+            <div class="row" style="border-top:none;padding:4px 0 0 0">
+              <div>
+                <div class="row-title">自动翻译（滚停防抖）</div>
+                <div class="row-desc">开启后先按 Alt+T 框定一次文献区；滚动停止且画面变化时自动重译（切窗 / Esc / × 自动停）。</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="auto_translate"><span class="slider"></span></label>
             </div>
           </div>
           <div class="status" id="aiStatus">先填好接口地址和 API Key，点「拉取模型」后再「测试连接」。</div>

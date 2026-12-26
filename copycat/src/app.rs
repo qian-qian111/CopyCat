@@ -103,7 +103,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ev = lp.0 as u32;
             if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 let c = config::current();
-                if let Some(cmd) = tray::popup_menu(hwnd, c.paused) {
+                if let Some(cmd) = tray::popup_menu(hwnd, c.paused, c.auto_translate) {
                     handle_command(hwnd, cmd);
                 }
             } else if ev == WM_LBUTTONDBLCLK {
@@ -193,7 +193,29 @@ fn handle_command(hwnd: HWND, cmd: usize) {
     match cmd {
         tray::ID_PICK => start_pick(),
         tray::ID_TRANSLATE_PICK => start_translate_pick(),
-        tray::ID_TRANSLATE_CLOSE => translate_overlay::hide(),
+        tray::ID_TRANSLATE_CLOSE => {
+            translate_overlay::disarm_auto_lock("tray_close");
+            translate_overlay::hide();
+        }
+        tray::ID_AUTO_TRANSLATE => {
+            let c = config::update(|c| c.auto_translate = !c.auto_translate);
+            if !c.auto_translate {
+                translate_overlay::disarm_auto_lock("tray_toggle_off");
+            }
+            let (x, y) = hook::cursor_pos();
+            toast::show(
+                if c.auto_translate {
+                    "↻ 自动翻译已开启（先 Alt+T 框定阅读区）"
+                } else {
+                    "自动翻译已关闭"
+                },
+                true,
+                x,
+                y,
+                2000,
+            );
+            mainwin::notify_changed();
+        }
         tray::ID_TOGGLE => {
             let c = config::update(|c| c.paused = !c.paused);
             hook::ENABLED.store(!c.paused, Ordering::Relaxed);
@@ -436,6 +458,11 @@ pub fn run() {
                 ticks = ticks.wrapping_add(1);
                 if ticks % 3 == 0 {
                     translate_overlay::poll_auto_hide();
+                    if let Some((ax, ay, aw, ah, asrc, arc)) =
+                        translate_overlay::poll_auto_retranslate()
+                    {
+                        pipeline::spawn_auto_translate_overlay(ax, ay, aw, ah, asrc, arc);
+                    }
                 }
                 match hook::take() {
                     hook::Ev::None => {}

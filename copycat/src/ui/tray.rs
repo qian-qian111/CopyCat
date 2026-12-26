@@ -24,6 +24,7 @@ pub const ID_SETTINGS: usize = 1008;
 pub const ID_MAINWIN: usize = 1009;
 pub const ID_TRANSLATE_PICK: usize = 1010;
 pub const ID_TRANSLATE_CLOSE: usize = 1011;
+pub const ID_AUTO_TRANSLATE: usize = 1012;
 
 static mut NID: Option<NOTIFYICONDATAW> = None;
 
@@ -141,7 +142,7 @@ pub fn remove() {
     }
 }
 
-pub fn popup_menu(hwnd: HWND, paused: bool) -> Option<usize> {
+pub fn popup_menu(hwnd: HWND, paused: bool, auto_translate: bool) -> Option<usize> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         let _ = AppendMenuW(
@@ -155,6 +156,17 @@ pub fn popup_menu(hwnd: HWND, paused: bool) -> Option<usize> {
             MF_STRING,
             ID_TRANSLATE_PICK,
             PCWSTR(wide("译 图内翻译（原位覆盖）").as_ptr()),
+        );
+        let auto_flags = if auto_translate {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            auto_flags,
+            ID_AUTO_TRANSLATE,
+            PCWSTR(wide("↻ 自动翻译（滚停防抖）").as_ptr()),
         );
         if crate::ui::translate_overlay::is_visible() {
             let _ = AppendMenuW(

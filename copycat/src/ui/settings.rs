@@ -26,6 +26,8 @@ pub fn cfg_json(c: &Config) -> Value {
         "ai_base_url": c.ai_base_url,
         "ai_model": c.ai_model,
         "translate_model": c.translate_model,
+        "auto_translate": c.auto_translate,
+        "auto_translate_delay_ms": c.auto_translate_delay_ms,
         "ai_api_key": c.ai_api_key,
         "ai_fallback_score": ((c.ai_fallback_score as f64) * 100.0).round() / 100.0,
         "show_toast": c.show_toast,
@@ -94,6 +96,12 @@ pub fn save_from_cfg(g: &Value) -> Config {
         }
         if let Some(tm) = s("translate_model") {
             c.translate_model = tm;
+        }
+        if let Some(b) = g.get("auto_translate").and_then(|x| x.as_bool()) {
+            c.auto_translate = b;
+        }
+        if let Some(n) = g.get("auto_translate_delay_ms").and_then(|x| x.as_u64()) {
+            c.auto_translate_delay_ms = n.clamp(400, 3000);
         }
         if let Some(k) = s("ai_api_key") {
             c.ai_api_key = k;

@@ -102,6 +102,10 @@ pub struct Config {
     pub ai_model: String,
     /// 可选：图内翻译/文本翻译专用极速模型（留空则沿用 ai_model，如填 glm-4-flash / qwen-turbo）
     pub translate_model: String,
+    /// 可选：图内翻译「自动翻译（滚停防抖）」模式（默认关闭）
+    pub auto_translate: bool,
+    /// 自动翻译滚停防抖等待毫秒数（400~3000，默认 900）
+    pub auto_translate_delay_ms: u64,
     /// API key，为空则不启用 AI 回退
     pub ai_api_key: String,
     /// OCR 质量低于这个分数时调用 AI
@@ -140,6 +144,8 @@ impl Default for Config {
             ai_base_url: "https://open.bigmodel.cn/api/paas/v4".to_string(),
             ai_model: "glm-4v-flash".to_string(),
             translate_model: String::new(),
+            auto_translate: false,
+            auto_translate_delay_ms: 900,
             ai_api_key: String::new(),
             ai_fallback_score: 0.85,
         }
@@ -318,6 +324,12 @@ impl Config {
                 "translate_model" => {
                     c.translate_model = v.to_string();
                 }
+                "auto_translate" => c.auto_translate = truthy(v),
+                "auto_translate_delay_ms" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        c.auto_translate_delay_ms = n.clamp(400, 3000);
+                    }
+                }
                 "ai_api_key" => c.ai_api_key = v.to_string(),
                 "ai_api_key_enc" => match crate::core::secret::unprotect(v) {
                     Ok(k) => c.ai_api_key = k,
@@ -401,6 +413,9 @@ impl Config {
         txt.push_str(&format!("ai_model = {}\n", self.ai_model));
         txt.push_str("# 可选：纯文本/图内翻译专用极速模型（留空沿用 ai_model；智谱建议 glm-4-flash，通义建议 qwen-turbo）\n");
         txt.push_str(&format!("translate_model = {}\n", self.translate_model));
+        txt.push_str("# 可选：图内自动翻译（滚停防抖，先用 Alt+T 框定一次文献区后生效；默认关闭）\n");
+        txt.push_str(&format!("auto_translate = {}\n", b(self.auto_translate)));
+        txt.push_str(&format!("auto_translate_delay_ms = {}\n", self.auto_translate_delay_ms));
         // API Key 不写明文：用 Windows DPAPI 加密后存 base64（只有当前 Windows 用户能解开）
         if self.ai_api_key.trim().is_empty() {
             txt.push_str("# API Key（留空 = 不启用 AI；填写后会自动用 DPAPI 加密保存）\nai_api_key_enc = \n");
@@ -458,6 +473,8 @@ mod tests {
              suppress_menu = false\n\
              theme = dark\n\
              translate_model = glm-4-flash\n\
+             auto_translate = true\n\
+             auto_translate_delay_ms = 120\n\
              unknown_future_key = foo\n",
         );
         assert_eq!(c.drag_threshold, 64);
@@ -468,5 +485,7 @@ mod tests {
         assert!(!c.suppress_menu);
         assert_eq!(c.theme, "dark");
         assert_eq!(c.translate_model, "glm-4-flash");
+        assert!(c.auto_translate);
+        assert_eq!(c.auto_translate_delay_ms, 400);
     }
 }

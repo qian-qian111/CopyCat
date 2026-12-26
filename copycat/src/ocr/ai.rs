@@ -13,7 +13,7 @@ use base64::Engine;
 use serde::Deserialize;
 
 const TRANS_CACHE_MAX: usize = 512;
-const TRANS_PROMPT_VER: &str = "p2";
+const TRANS_PROMPT_VER: &str = "p3";
 
 struct TransCache {
     map: HashMap<String, String>,
@@ -399,6 +399,8 @@ pub fn translate_blocks_with_stats(
     // 批内去重：相同归一化文本只发一次（例如论文里出现 4 次的 Google Brain），译完回填全部位置
     let mut unique_keys: Vec<String> = Vec::new();
     let mut unique_texts: Vec<String> = Vec::new();
+    let mut unique_protected: Vec<crate::ocr::blocks::ProtectedText> = Vec::new();
+    let mut unique_masked: Vec<String> = Vec::new();
     let mut key_to_uid: HashMap<String, usize> = HashMap::new();
     let mut uid_slots: Vec<Vec<usize>> = Vec::new();
 
@@ -412,6 +414,9 @@ pub fn translate_blocks_with_stats(
         } else {
             let uid = unique_texts.len();
             key_to_uid.insert(k.clone(), uid);
+            let prot = crate::ocr::blocks::protect_tokens(t);
+            unique_masked.push(prot.masked.clone());
+            unique_protected.push(prot);
             unique_keys.push(k);
             unique_texts.push(t.clone());
             uid_slots.push(vec![i]);
@@ -435,7 +440,7 @@ pub fn translate_blocks_with_stats(
     let target_name = if target == "en" { "English" } else { "简体中文" };
 
     // 按 ≤7 条切分，最多 2 路并发（规避小模型长数组漏项及尾延迟，同时避免触发免费档 429）
-    let chunks: Vec<&[String]> = unique_texts.chunks(CHUNK_SIZE).collect();
+    let chunks: Vec<&[String]> = unique_masked.chunks(CHUNK_SIZE).collect();
     let mut merged: Vec<Option<String>> = vec![None; unique_texts.len()];
     let mut first_err: Option<String> = None;
     let mut any_ok = false;
@@ -539,8 +544,18 @@ pub fn translate_blocks_with_stats(
     for uid in 0..unique_texts.len() {
         let val = match merged[uid].take() {
             Some(tr) if !tr.trim().is_empty() => {
-                cache_put(unique_keys[uid].clone(), tr.clone());
-                tr
+                let (restored, missed) =
+                    crate::ocr::blocks::restore_tokens(&tr, &unique_protected[uid].tokens);
+                if missed > 0 {
+                    crate::core::log::log(&format!(
+                        "translate placeholder missed ({missed}/{}, uid={uid})",
+                        unique_protected[uid].tokens.len()
+                    ));
+                } else {
+                    // 仅当占位符完整无损时写入 LRU 缓存
+                    cache_put(unique_keys[uid].clone(), restored.clone());
+                }
+                restored
             }
             // 模型漏回某项时保留原文（同时计数供 UI 如实提示，不破坏整页译文）
             _ => {
@@ -576,7 +591,7 @@ fn request_indexed_chunk(
     let prompt = format!(
         "你是学术文献翻译器。把下面 JSON 对象中每个键对应的英文翻译成{target_name}（即使含轻微 OCR 拼写误差如 Submited、dominent、fgures 也请按语义正常翻译）。\n\
          仅返回包含相同键（\"0\"..\"{}\"）且值为纯字符串的合法 JSON 对象，不要嵌套对象、不要解释。\n\
-         仅当某项本身就是纯作者姓名、机构名（如 Google Brain）、邮箱、纯 URL/arXiv 编号、纯公式或纯论文标题时原样保留，其余正文、摘要、日期说明、Comments/Subjects/Submission history 等字段名都必须译成{target_name}，禁用“状态-of-the-art”类中英夹杂硬译，保留变量符号与引用编号。\n\
+         仅当某项本身就是纯作者姓名、机构名（如 Google Brain）、邮箱、纯 URL/arXiv 编号、纯公式或纯论文标题时原样保留，其余正文、摘要、日期说明、Comments/Subjects/Submission history 等字段名都必须译成{target_name}，禁用“状态-of-the-art”类中英夹杂硬译，保留变量符号、引用编号与形如 ⟦0⟧、⟦1⟧ 的占位符原样不动。\n\
          输入：{input_json}",
         chunk.len().saturating_sub(1)
     );

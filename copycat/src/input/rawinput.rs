@@ -28,6 +28,8 @@ const VK_RMENU: u16 = 0xA5;
 // RAWMOUSE.usButtonFlags
 const RI_MOUSE_RIGHT_BUTTON_DOWN: u16 = 0x0004;
 const RI_MOUSE_RIGHT_BUTTON_UP: u16 = 0x0008;
+const RI_MOUSE_WHEEL: u16 = 0x0400;
+const RI_MOUSE_HWHEEL: u16 = 0x0800;
 // RAWKEYBOARD.Flags
 const RI_KEY_BREAK: u16 = 0x01;
 
@@ -126,6 +128,9 @@ pub fn handle(lparam: LPARAM) -> bool {
                 if flags & RI_MOUSE_RIGHT_BUTTON_UP != 0 {
                     RIGHT_DOWN.store(false, Ordering::Relaxed);
                     changed = true;
+                }
+                if flags & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0 {
+                    crate::input::hook::bump_wheel_seq();
                 }
             }
             t if t == RIM_TYPEKEYBOARD.0 => {

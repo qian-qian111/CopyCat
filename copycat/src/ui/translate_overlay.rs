@@ -745,6 +745,7 @@ unsafe extern "system" fn overlay_wndproc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            disarm_auto_lock("overlay_rclick");
             hide();
             LRESULT(0)
         }
@@ -771,11 +772,13 @@ unsafe extern "system" fn capsule_wndproc(
             } else if x < x3 {
                 toggle_pin();
             } else {
+                disarm_auto_lock("capsule_close");
                 hide();
             }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            disarm_auto_lock("capsule_rclick");
             hide();
             LRESULT(0)
         }
@@ -992,11 +995,176 @@ pub fn poll_auto_hide() {
         rc_changed,
         wheel_changed,
     ) {
+        // 滚轮触发隐藏时保留 Smart Lock 锁定区域以便滚停后自动重译；其余原因（Esc/切窗/移窗/最小化）立即撤防
+        let keep_lock = wheel_changed && !esc && alive && !iconic && !rc_changed && {
+            let matches_src = src_hwnd != 0 && fg_raw == src_hwnd;
+            let matches_init = init_fg != 0 && fg_raw == init_fg;
+            fg_raw == 0 || fg_is_own || matches_src || matches_init || (src_hwnd == 0 && init_fg == 0)
+        };
+        if !keep_lock {
+            disarm_auto_lock("auto_hide");
+        }
         crate::core::log::log(&format!(
-            "translate overlay auto-hide (esc={esc}, wheel={wheel_changed}, src={src_hwnd}, init_fg={init_fg}, fg={fg_raw}, fg_own={fg_is_own}, alive={alive}, iconic={iconic}, rect_changed={rc_changed})"
+            "translate overlay auto-hide (esc={esc}, wheel={wheel_changed}, keep_lock={keep_lock}, src={src_hwnd}, init_fg={init_fg}, fg={fg_raw}, fg_own={fg_is_own}, alive={alive}, iconic={iconic}, rect_changed={rc_changed})"
         ));
         hide();
     }
+}
+
+// ---------------------------------------------------------------------------
+// 第二期：Smart Lock 自动翻译（滚停防抖）
+// ---------------------------------------------------------------------------
+
+struct AutoLock {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    source_hwnd: isize,
+    source_rect: RECT,
+    initial_fg: isize,
+    armed_wheel_seq: u64,
+    pending_retranslate: bool,
+    last_wheel_time: std::time::Instant,
+    last_fingerprint: Option<[u8; 64]>,
+}
+
+static AUTO_LOCK: Mutex<Option<AutoLock>> = Mutex::new(None);
+
+#[allow(clippy::too_many_arguments)]
+pub fn arm_auto_lock(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    source_hwnd: isize,
+    source_rect: RECT,
+    initial_fg: isize,
+    fp: Option<[u8; 64]>,
+) {
+    let wheel = crate::input::hook::wheel_seq();
+    if let Ok(mut g) = AUTO_LOCK.lock() {
+        *g = Some(AutoLock {
+            x,
+            y,
+            w,
+            h,
+            source_hwnd,
+            source_rect,
+            initial_fg,
+            armed_wheel_seq: wheel,
+            pending_retranslate: false,
+            last_wheel_time: std::time::Instant::now(),
+            last_fingerprint: fp,
+        });
+    }
+    crate::core::log::log(&format!(
+        "auto-translate lock armed rect=({x},{y},{w},{h}) src={source_hwnd}"
+    ));
+}
+
+pub fn update_auto_lock_fp(fp: Option<[u8; 64]>) {
+    if let Ok(mut g) = AUTO_LOCK.lock() {
+        if let Some(lock) = g.as_mut() {
+            lock.last_fingerprint = fp;
+        }
+    }
+}
+
+pub fn auto_lock_last_fp() -> Option<[u8; 64]> {
+    AUTO_LOCK.lock().ok()?.as_ref()?.last_fingerprint
+}
+
+pub fn disarm_auto_lock(reason: &str) {
+    if let Ok(mut g) = AUTO_LOCK.lock() {
+        if g.take().is_some() {
+            crate::core::log::log(&format!("auto-translate lock disarmed ({reason})"));
+        }
+    }
+}
+
+/// 纯函数：判断 Smart Lock 是否应在滚停防抖后触发自动重译（便于单元测试）。
+#[cfg(test)]
+fn should_fire_auto_retranslate(
+    pending: bool,
+    elapsed_ms: u128,
+    delay_ms: u64,
+    enabled: bool,
+    paused: bool,
+) -> bool {
+    enabled && !paused && pending && elapsed_ms >= delay_ms as u128
+}
+
+/// 工作线程周期性调用（约每 30ms）：滚轮停止达到防抖延迟后返回待重译选区。
+pub fn poll_auto_retranslate() -> Option<(i32, i32, i32, i32, isize, RECT)> {
+    let c = crate::core::config::current();
+    if !c.auto_translate || c.paused {
+        disarm_auto_lock("disabled_or_paused");
+        return None;
+    }
+    let esc = !crate::capture::overlay::is_active()
+        && unsafe { (GetAsyncKeyState(VK_ESCAPE) as u16) & 0x8000 != 0 };
+    if esc {
+        disarm_auto_lock("esc");
+        return None;
+    }
+    let wheel = crate::input::hook::wheel_seq();
+    let delay_ms = c.auto_translate_delay_ms.clamp(400, 3000) as u128;
+
+    let mut fire = None;
+    let mut should_disarm = None;
+    if let Ok(mut g) = AUTO_LOCK.lock() {
+        if let Some(lock) = g.as_mut() {
+            // 若目标窗已关闭/最小化/移动缩放或切到了其他软件，立即撤防避免误耗 Token
+            let (fg_raw, fg_own, alive, iconic, rc_changed) = unsafe {
+                let fg = GetForegroundWindow();
+                let fg_own = is_own_window(fg);
+                let (alive, iconic, changed) = if lock.source_hwnd != 0 {
+                    let src = HWND(lock.source_hwnd as *mut _);
+                    let alive = IsWindow(src).as_bool();
+                    let iconic = alive && IsIconic(src).as_bool();
+                    let mut cur_rc = RECT::default();
+                    let got = alive && GetWindowRect(src, &mut cur_rc).is_ok();
+                    let changed = got && rect_differs(cur_rc, lock.source_rect);
+                    (alive, iconic, changed)
+                } else {
+                    (true, false, false)
+                };
+                (fg.0 as isize, fg_own, alive, iconic, changed)
+            };
+            let matches_src = lock.source_hwnd != 0 && fg_raw == lock.source_hwnd;
+            let matches_init = lock.initial_fg != 0 && fg_raw == lock.initial_fg;
+            let fg_switched = fg_raw != 0
+                && !fg_own
+                && (lock.source_hwnd != 0 || lock.initial_fg != 0)
+                && !matches_src
+                && !matches_init;
+            if !alive || iconic || rc_changed || fg_switched {
+                should_disarm = Some("window_changed");
+            } else {
+                if wheel != lock.armed_wheel_seq {
+                    lock.armed_wheel_seq = wheel;
+                    lock.pending_retranslate = true;
+                    lock.last_wheel_time = std::time::Instant::now();
+                } else if lock.pending_retranslate && lock.last_wheel_time.elapsed().as_millis() >= delay_ms {
+                    lock.pending_retranslate = false;
+                    fire = Some((
+                        lock.x,
+                        lock.y,
+                        lock.w,
+                        lock.h,
+                        lock.source_hwnd,
+                        lock.source_rect,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(reason) = should_disarm {
+        disarm_auto_lock(reason);
+        return None;
+    }
+    fire
 }
 
 /// 消除相邻水平重叠卡片的轻微垂直重叠：按 top 排序、最多 3 轮沿中线对称切分并安全 clamp，绝不倒挂或互相裁字。
@@ -1247,5 +1415,14 @@ mod tests {
         // 卡片外角应保持完全透明
         let corner = ((4 * cw + 4) * 4) as usize;
         assert_eq!(canvas[corner + 3], 0);
+    }
+
+    #[test]
+    fn auto_retranslate_gate_respects_enabled_paused_and_debounce() {
+        assert!(!should_fire_auto_retranslate(true, 1000, 900, false, false));
+        assert!(!should_fire_auto_retranslate(true, 1000, 900, true, true));
+        assert!(!should_fire_auto_retranslate(false, 1000, 900, true, false));
+        assert!(!should_fire_auto_retranslate(true, 500, 900, true, false));
+        assert!(should_fire_auto_retranslate(true, 900, 900, true, false));
     }
 }

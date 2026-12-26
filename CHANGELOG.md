@@ -4,7 +4,23 @@
 
 ---
 
-## [v1.1.1] - 2026-12-26（本地已验证 · 未推送）
+## [v1.2.0] - 2026-12-27（本地已验证 · 未推送）
+- **新增（第二期：公式/引用占位符保护 + Smart Lock 自动翻译）**：
+  - **占位符保护**（`blocks.rs` + `ai.rs`）：发送翻译前自动将 LaTeX 公式（`$$...$$` 与非货币行内 `$...$`）、行内代码（`` `...` ``）、URL 及数字引用编号（如 `[12, 13]` / `[3-5]`）替换为惰性 `⟦0⟧`..`⟦n⟧`；译回后还原（兼容 `⟦ 0 ⟧` 空格抖动），缺失占位符时记录告警且不写入 LRU 缓存；缓存协议升至 `p3`。
+  - **Smart Lock 自动翻译（滚停防抖，默认关闭）**（`config.rs` / `capture/mod.rs` / `pipeline.rs` / `translate_overlay.rs` / `app.rs`）：
+    - 新增配置 `auto_translate`（默认 `false`）与 `auto_translate_delay_ms`（默认 `900`，范围 `400..=3000`）；
+    - 开启后先用 `Alt+T` 框定一次文献区即可锁定；滚轮滚动时立即隐藏旧译文但保留锁定，滚停满防抖延迟后用 `8×8` 灰度指纹（`< 0.1 ms`）判定画面确有变化（≥ 4 格变化）才静默触发重译；切窗、移窗/缩放/最小化、按 `Esc`、点胶囊 `×` 或暂停/关闭开关即刻撤防，零失控消耗 Token。
+  - **双通道滚轮检测**（`input/hook.rs` + `input/rawinput.rs`）：新增 `bump_wheel_seq()` 并接入 `RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL`，确保 `WH_MOUSE_LL` 被高权限窗口绕过时仍能可靠检测滚轮。
+  - **托盘与设置页入口**（`ui/tray.rs` / `ui/settings.rs` / `ui/assets/main.{html,js}`）：托盘右键新增可勾选「↻ 自动翻译（滚停防抖）」；设置页开放开关与防抖毫秒数，并修正「翻译专用模型」提示文案。
+- **验证（全部通过）**：`copycat` **`64` 单测**（0 警告）+ `20` 用例 OCR 回归（`--release`，**20/20 `drop=0`，总 `2.96s`**）+ `node --check main.js` + **`23/23` E2E** + 第二期实机专项验证（`⟦0⟧ → [12]` 还原、滚轮隐藏保留锁定、`500ms` 防抖自动重译第 2 页 `cap=7ms ocr=116ms api=2ms`、胶囊 `×` 撤防、剪贴板零污染）。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`5da2407883bba927592d46c7596210b9d11d0628a4891419155fe832273af98e`
+  - `CopyCat-Setup.exe`：`5819c9ba6c08922be6c272117496e596acc010e64189c67c2b6fa394ce0ae85b`
+  - Payload `CCPAYL2`：`47d0768d953b0f40facdf7ba435e52933bf29d7087fe10ad0bdda69f2a8d92df`
+
+---
+
+## [v1.1.1] - 2026-12-26（GitHub Latest）
 - **修复（静态源码审阅核实项）**：
   - `launcher/src/payload.rs`：V1/V2 footer 改用 `checked_add`/`checked_sub` 防溢出；`extract()` 拒绝非法路径/符号链接/硬链接/非普通文件（不再 `continue` 静默跳过），并逐级检查目标目录重解析点/符号链接防路径穿越；
   - `launcher/src/installer.rs`：不再忽略 `spawn()`、开始菜单快捷方式及 `create_dir_all()` 错误，统一汇总至完成提示；

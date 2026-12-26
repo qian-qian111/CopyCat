@@ -26,6 +26,95 @@ pub struct TextBlock {
     pub avg_line_h: f32,
 }
 
+/// 占位符保护结果：把公式/引用编号/行内代码/URL 替换为惰性 `⟦k⟧`，防止翻译模型误改。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtectedText {
+    pub masked: String,
+    pub tokens: Vec<String>,
+}
+
+fn looks_like_inline_math(inner: &str) -> bool {
+    let t = inner.trim();
+    if t.is_empty() || t.len() > 80 || t.contains('\n') {
+        return false;
+    }
+    // 排除纯金额（如 `$5`、`$3.50`、`$1,200`）
+    if t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' ')) {
+        return false;
+    }
+    let has_math_op = t
+        .chars()
+        .any(|c| matches!(c, '\\' | '^' | '_' | '=' | '+' | '*' | '/' | '<' | '>' | '∑' | '∫' | 'α'..='ω' | 'Α'..='Ω'));
+    let is_single_var = t.len() == 1 && t.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+    let is_short_call = t.contains('(') && t.contains(')') && t.len() <= 24;
+    has_math_op || is_single_var || is_short_call
+}
+
+/// 将段落中不可翻译的公式、行内代码、URL 与数字引用编号（如 `[12, 13]`）替换为 `⟦0⟧`..`⟦n⟧`。
+pub fn protect_tokens(text: &str) -> ProtectedText {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"\$\$[\s\S]+?\$\$|`[^`\n]{1,120}`|https?://[^\s,;)>\]]+|\[[0-9]{1,3}(?:\s*[,;\-–]\s*[0-9]{1,3})*\]|\$[^$\n]{1,80}\$",
+        )
+        .expect("valid protect regex")
+    });
+
+    let mut out = String::with_capacity(text.len());
+    let mut tokens: Vec<String> = Vec::new();
+    let mut last = 0usize;
+    for m in re.find_iter(text) {
+        let seg = m.as_str();
+        // 对单个 $...$ 额外排除货币金额
+        if seg.starts_with('$') && !seg.starts_with("$$") {
+            let inner = &seg[1..seg.len().saturating_sub(1)];
+            if !looks_like_inline_math(inner) {
+                continue;
+            }
+        }
+        out.push_str(&text[last..m.start()]);
+        let id = tokens.len();
+        tokens.push(seg.to_string());
+        out.push_str(&format!("⟦{id}⟧"));
+        last = m.end();
+    }
+    out.push_str(&text[last..]);
+    ProtectedText { masked: out, tokens }
+}
+
+/// 还原 `⟦k⟧` 占位符，兼容模型偶尔添加的空格（`⟦ 0 ⟧`）。
+/// 返回 `(还原后文本, 仍缺失的占位符数量)`。
+pub fn restore_tokens(translated: &str, tokens: &[String]) -> (String, usize) {
+    if tokens.is_empty() {
+        return (translated.to_string(), 0);
+    }
+    use regex::Regex;
+    let mut out = translated.to_string();
+    let mut missing = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        let exact = format!("⟦{i}⟧");
+        if out.contains(&exact) {
+            out = out.replace(&exact, tok);
+            continue;
+        }
+        let pat = format!(r"⟦\s*{i}\s*⟧");
+        if let Ok(re) = Regex::new(&pat) {
+            if re.is_match(&out) {
+                out = re.replace_all(&out, regex::NoExpand(tok.as_str())).into_owned();
+                continue;
+            }
+        }
+        // 若模型已原样输出真实 token（如 `[12]` 或 URL），视作未丢失
+        if out.contains(tok) {
+            continue;
+        }
+        missing += 1;
+    }
+    (out, missing)
+}
+
 /// 文本是否包含中日韩汉字（简体/繁体/扩展 A）。
 pub fn has_cjk(s: &str) -> bool {
     s.chars()
@@ -425,5 +514,27 @@ mod tests {
         assert!((blocks[0].avg_line_h - 16.0).abs() < 0.1);
         assert!(has_cjk("评论：15页"));
         assert!(!has_cjk("Attention Is All You Need"));
+    }
+
+    #[test]
+    fn protect_and_restore_tokens_preserves_math_code_urls_citations_and_skips_currency() {
+        let src = "Price is $5 and $3.50, while $E(X)=x^2$ with `foo_bar()` at https://arxiv.org/abs/1706.03762 [1, 2].";
+        let pt = protect_tokens(src);
+        assert!(pt.masked.contains("$5") && pt.masked.contains("$3.50"), "currency must stay plain: {}", pt.masked);
+        assert!(pt.masked.contains("⟦0⟧") && pt.masked.contains("⟦1⟧") && pt.masked.contains("⟦2⟧") && pt.masked.contains("⟦3⟧"));
+        assert_eq!(pt.tokens.len(), 4);
+
+        // 模拟译文（含 1 处多余空格 `⟦ 1 ⟧`）
+        let tr = "价格为 $5 与 $3.50，其中 ⟦0⟧ 配合 ⟦ 1 ⟧ 位于 ⟦2⟧ ⟦3⟧。";
+        let (restored, missed) = restore_tokens(tr, &pt.tokens);
+        assert_eq!(missed, 0);
+        assert!(restored.contains("$E(X)=x^2$"));
+        assert!(restored.contains("`foo_bar()`"));
+        assert!(restored.contains("https://arxiv.org/abs/1706.03762"));
+        assert!(restored.contains("[1, 2]"));
+
+        // 模拟模型丢失占位符：应诚实计入 missed
+        let (_, missed2) = restore_tokens("价格为 $5 与 $3.50。", &pt.tokens);
+        assert_eq!(missed2, 4);
     }
 }

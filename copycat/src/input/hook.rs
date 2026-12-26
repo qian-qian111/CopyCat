@@ -50,6 +50,11 @@ const WM_MOUSEHWHEEL_MSG: u32 = 0x020E;
 pub fn wheel_seq() -> u64 {
     WHEEL_SEQ.load(Ordering::Relaxed)
 }
+
+#[inline]
+pub fn bump_wheel_seq() {
+    WHEEL_SEQ.fetch_add(1, Ordering::Relaxed);
+}
 /// 键盘低级钩子同步维护的 Alt 状态（避免钩子回调里调 GetAsyncKeyState）
 static HOOK_ALT: AtomicBool = AtomicBool::new(false);
 static KBD_HOOK_LIVE: AtomicBool = AtomicBool::new(false);
@@ -205,7 +210,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             }
         }
         WM_MOUSEWHEEL_MSG | WM_MOUSEHWHEEL_MSG => {
-            WHEEL_SEQ.fetch_add(1, Ordering::Relaxed);
+            bump_wheel_seq();
         }
         WM_MOUSEMOVE => {}
         _ => {}

@@ -76,7 +76,25 @@ pub fn spawn_translate_overlay(
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         std::thread::sleep(std::time::Duration::from_millis(55));
-        run_translate_overlay(x, y, w, h, source_hwnd, source_rect);
+        run_translate_overlay(x, y, w, h, source_hwnd, source_rect, false);
+        OCR_BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Smart Lock 滚停自动重译：先用 8×8 指纹（<0.1ms）过滤无效抖动，画面确有变化才走缓存/翻译。
+pub fn spawn_auto_translate_overlay(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    source_hwnd: isize,
+    source_rect: windows::Win32::Foundation::RECT,
+) {
+    if OCR_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        run_translate_overlay(x, y, w, h, source_hwnd, source_rect, true);
         OCR_BUSY.store(false, Ordering::SeqCst);
     });
 }
@@ -88,20 +106,23 @@ fn run_translate_overlay(
     hh: i32,
     source_hwnd: isize,
     source_rect: windows::Win32::Foundation::RECT,
+    is_auto: bool,
 ) {
     let c = config::current();
     let cx = x + ww / 2;
     let cy = y + hh;
 
     if !ai::translate_available(&c) {
-        log::log("translate overlay aborted: no API key / local endpoint");
-        toast::show(
-            "请先在「设置」填写 API Key 或本地 Ollama 地址",
-            false,
-            cx,
-            cy,
-            2600,
-        );
+        if !is_auto {
+            log::log("translate overlay aborted: no API key / local endpoint");
+            toast::show(
+                "请先在「设置」填写 API Key 或本地 Ollama 地址",
+                false,
+                cx,
+                cy,
+                2600,
+            );
+        }
         return;
     }
 
@@ -116,12 +137,26 @@ fn run_translate_overlay(
     };
     let Some(frame) = capture::capture_rect(x, y, ww, hh) else {
         log::log("translate overlay capture failed");
-        toast::show("✕ 抓屏失败", false, cx, cy, 1800);
+        if !is_auto {
+            toast::show("✕ 抓屏失败", false, cx, cy, 1800);
+        }
         return;
     };
+    let fp = capture::frame_fingerprint(&frame);
+    if is_auto {
+        if let (Some(prev), Some(cur)) = (translate_overlay::auto_lock_last_fp(), fp) {
+            let changed = capture::fingerprint_changed_cells(&prev, &cur);
+            if changed < 4 {
+                log::log(&format!("auto-translate skipped: frame unchanged (changed_cells={changed})"));
+                return;
+            }
+        }
+    }
     let cap_ms = t_cap.elapsed().as_millis();
 
-    toast::show("图内识别与翻译中…", true, cx, cy, 15000);
+    if !is_auto {
+        toast::show("图内识别与翻译中…", true, cx, cy, 15000);
+    }
 
     // 默认直接走 OCR（避免网页 DOM 文本抢跑，专注图片内文字）
     let t_ocr = std::time::Instant::now();
@@ -213,13 +248,21 @@ fn run_translate_overlay(
                 init_fg,
             );
             log::log(&format!(
-                "translate overlay ok: det={det_boxes} dropped={dropped_low} total={total_blocks} filtered={filtered_out} sent={} omitted={} cache={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",
+                "translate overlay ok (auto={is_auto}): det={det_boxes} dropped={dropped_low} total={total_blocks} filtered={filtered_out} sent={} omitted={} cache={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",
                 res.sent_count, res.omitted_count, res.cache_hits, res.model
             ));
+            // 无论本次是手动触发还是自动重译，只要开启 auto_translate 就保持 Smart Lock 锁定并更新指纹
+            if c.auto_translate {
+                if is_auto {
+                    translate_overlay::update_auto_lock_fp(fp);
+                } else {
+                    translate_overlay::arm_auto_lock(x, y, ww, hh, bind_hwnd, bind_rect, init_fg, fp);
+                }
+            }
             if !sample.is_empty() {
                 log::log(&format!("translate sample: {}", sample.join(" | ")));
             }
-            if rendered == 0 {
+            if rendered == 0 && !is_auto {
                 toast::show("译文与原文一致，未遮挡原图", true, cx, cy, 1600);
             } else if res.omitted_count > 0 {
                 toast::show(
