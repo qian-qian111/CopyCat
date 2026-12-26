@@ -1,4 +1,4 @@
-//! 图内原位翻译覆盖层（模式 A · v1.1.0-beta.1 软边圆角贴合 + 滚动/切窗自动隐藏）。
+//! 图内原位翻译覆盖层（模式 A · 软边圆角贴合 + 滚动/切窗自动隐藏）。
 //!
 //! 特点：
 //! - 纯 Win32 `UpdateLayeredWindow` 32 位预乘 Alpha DIB，零 ChromaKey 锯齿、零额外 WebView2、零剪贴板污染；
@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     GdiFlush, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
     ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER,
-    DT_EDITCONTROL, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DT_EDITCONTROL, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     FF_SWISS, FW_MEDIUM, FW_SEMIBOLD, HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -157,18 +157,29 @@ fn draw_rounded_card(
     let fx1 = rc.right as f32;
     let fy1 = rc.bottom as f32;
     let r = radius.min((fx1 - fx0) * 0.5).min((fy1 - fy0) * 0.5).max(0.0);
+    // 内侧无圆角无描边的实心快速路径（跳过逐像素 sqrt，像素输出完全一致）
+    let margin = r.max(2.0);
+    let in_x0 = (fx0 + margin).ceil() as i32;
+    let in_y0 = (fy0 + margin).ceil() as i32;
+    let in_x1 = (fx1 - margin).floor() as i32;
+    let in_y1 = (fy1 - margin).floor() as i32;
 
     for y in y0..y1 {
         let py = y as f32 + 0.5;
         let row = (y * cw * 4) as usize;
+        let row_solid = y >= in_y0 && y < in_y1;
         for x in x0..x1 {
+            let off = row + (x * 4) as usize;
+            if row_solid && x >= in_x0 && x < in_x1 {
+                blend_premul(&mut canvas[off..off + 4], fill_rgb, fill_alpha);
+                continue;
+            }
             let px_c = x as f32 + 0.5;
             let d = rounded_rect_sdf(px_c, py, fx0, fy0, fx1, fy1, r);
             let outer_cov = (0.5 - d).clamp(0.0, 1.0);
             if outer_cov <= 0.001 {
                 continue;
             }
-            let off = row + (x * 4) as usize;
             let fa = (fill_alpha as f32 * outer_cov).round() as u8;
             blend_premul(&mut canvas[off..off + 4], fill_rgb, fa);
 
@@ -263,10 +274,13 @@ unsafe fn draw_text_onto_canvas(
     if u16_buf.is_empty() {
         return;
     }
+    let Some(sbytes) = crate::capture::checked_bgra_len(tw, th) else {
+        return;
+    };
     let Some((sdc, sdib, sold, sbits)) = create_topdown_dib(tw, th) else {
         return;
     };
-    let sslice = std::slice::from_raw_parts_mut(sbits, (tw * th * 4) as usize);
+    let sslice = std::slice::from_raw_parts_mut(sbits, sbytes);
     sslice.fill(0);
 
     let font = make_font(font_px, semibold);
@@ -305,16 +319,12 @@ unsafe fn draw_text_onto_canvas(
     let _ = DeleteDC(sdc);
 }
 
-unsafe fn fit_font_and_draw_canvas(
-    canvas: &mut [u8],
-    cw: i32,
-    ch: i32,
+unsafe fn measure_fit_font(
     rc: RECT,
     text: &str,
-    fg: [u8; 3],
     dpi_min: i32,
     dpi_max: i32,
-) {
+) -> Option<(i32, RECT)> {
     let pad_x = ((rc.right - rc.left) / 30).clamp(3, 8);
     let box_total_h = rc.bottom - rc.top;
     let pad_y = if box_total_h < dpi_min * 2 + 4 {
@@ -331,18 +341,18 @@ unsafe fn fit_font_and_draw_canvas(
     let box_w = inner.right - inner.left;
     let box_h = inner.bottom - inner.top;
     let mut u16_buf: Vec<u16> = text.encode_utf16().collect();
-    if u16_buf.is_empty() {
-        return;
+    if u16_buf.is_empty() || box_w <= 2 || box_h <= 2 {
+        return None;
     }
 
     let mdc = CreateCompatibleDC(None);
     if mdc.is_invalid() {
-        return;
+        return None;
     }
     let chars = text.chars().count().max(1) as f32;
     let est = ((box_w as f32 * box_h as f32) / (chars * 1.12)).sqrt() as i32;
     let hi = est.clamp(dpi_min, dpi_max.min(box_h.max(dpi_min)));
-    let mut chosen = dpi_min;
+    let mut chosen = None;
     let mut measured_h = box_h;
     let mut sz = hi;
     while sz >= dpi_min {
@@ -360,14 +370,15 @@ unsafe fn fit_font_and_draw_canvas(
         let h_used = calc.bottom - calc.top;
         measured_h = h_used;
         if h_used <= box_h {
-            chosen = sz;
+            chosen = Some(sz);
             break;
         }
         sz -= if sz > 18 { 2 } else { 1 };
     }
     let _ = DeleteDC(mdc);
 
-    // 若译文高度小于卡片高度，垂直居中对齐原排版基线；超出则末尾优雅省略
+    // 严禁使用 DT_END_ELLIPSIS 静默省略译文：最小字号仍放不下时放弃覆盖该块并保留原图
+    let font_px = chosen?;
     let draw_rc = if measured_h < box_h {
         let dy = (box_h - measured_h) / 2;
         RECT {
@@ -379,12 +390,7 @@ unsafe fn fit_font_and_draw_canvas(
     } else {
         inner
     };
-    let flags = if measured_h > box_h {
-        DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_END_ELLIPSIS
-    } else {
-        DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX
-    };
-    draw_text_onto_canvas(canvas, cw, ch, draw_rc, text, fg, chosen, false, flags);
+    Some((font_px, draw_rc))
 }
 
 unsafe fn push_layered_window(
@@ -440,10 +446,14 @@ unsafe fn render_overlay(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
         return;
     }
+    let Some(canvas_bytes) = crate::capture::checked_bgra_len(w, h) else {
+        crate::core::log::log(&format!("translate overlay skipped oversized canvas ({w}x{h})"));
+        return;
+    };
     let Some((dc, dib, old, bits)) = create_topdown_dib(w, h) else {
         return;
     };
-    let canvas = std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize);
+    let canvas = std::slice::from_raw_parts_mut(bits, canvas_bytes);
     canvas.fill(0);
 
     let min_px = dpi_scale(hwnd, 8);
@@ -471,8 +481,25 @@ unsafe fn render_overlay(hwnd: HWND) {
     }
     resolve_vertical_overlaps(&mut items);
 
+    // 预先测量适配字号：最小字号仍放不下时不画空卡片也不画省略号，保留原图可见并记日志
+    let mut fitted: Vec<(RECT, &TextBlock, &str, i32, RECT)> = Vec::with_capacity(items.len());
+    let mut overflow_skipped = 0usize;
+    for (brc, b, text) in items {
+        let line_cap = ((b.avg_line_h * 0.72).round() as i32).clamp(min_px, max_px);
+        if let Some((font_px, draw_rc)) = measure_fit_font(brc, text, min_px, line_cap) {
+            fitted.push((brc, b, text, font_px, draw_rc));
+        } else {
+            overflow_skipped += 1;
+        }
+    }
+    if overflow_skipped > 0 {
+        crate::core::log::log(&format!(
+            "translate overlay skipped {overflow_skipped} overflowing block(s) (no ellipsis truncation)"
+        ));
+    }
+
     // Pass 1：先画全部圆角软底卡片
-    for (brc, b, _) in &items {
+    for (brc, b, _, _, _) in &fitted {
         draw_rounded_card(
             canvas,
             w,
@@ -484,10 +511,10 @@ unsafe fn render_overlay(hwnd: HWND) {
             Some(soft_border_rgb(b.bg_rgb)),
         );
     }
-    // Pass 2：再画全部文字（DBNet UNCLIP 框高约为实际字高 1.45~1.6 倍，按 0.72 封顶可 1:1 匹配原排版字号）
-    for (brc, b, text) in &items {
-        let line_cap = ((b.avg_line_h * 0.72).round() as i32).clamp(min_px, max_px);
-        fit_font_and_draw_canvas(canvas, w, h, *brc, text, b.fg_rgb, min_px, line_cap);
+    // Pass 2：再画全部完整译文（无 DT_END_ELLIPSIS）
+    let draw_flags = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
+    for (_, b, text, font_px, draw_rc) in &fitted {
+        draw_text_onto_canvas(canvas, w, h, *draw_rc, text, b.fg_rgb, *font_px, false, draw_flags);
     }
 
     push_layered_window(hwnd, ox, oy, w, h, dc);
@@ -972,33 +999,48 @@ pub fn poll_auto_hide() {
     }
 }
 
-/// 消除相邻水平重叠卡片的轻微垂直重叠：沿中线对称切分并保留 1px 呼吸缝，绝不互相裁字。
+/// 消除相邻水平重叠卡片的轻微垂直重叠：按 top 排序、最多 3 轮沿中线对称切分并安全 clamp，绝不倒挂或互相裁字。
 fn resolve_vertical_overlaps<T>(items: &mut [(RECT, T, &str)]) {
     let n = items.len();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let (a, b) = (items[i].0, items[j].0);
-            let h_overlap = a.right.min(b.right) - a.left.max(b.left);
-            if h_overlap <= 4 {
-                continue;
-            }
-            let v_overlap = a.bottom.min(b.bottom) - a.top.max(b.top);
-            if v_overlap <= 0 {
-                continue;
-            }
-            let min_h = (a.bottom - a.top).min(b.bottom - b.top);
-            // 仅处理轻中度垂直侵占（避免误拆真正完全嵌套的盒子）
-            if v_overlap < min_h * 7 / 10 {
-                if a.top <= b.top {
+    if n < 2 {
+        return;
+    }
+    items.sort_by_key(|it| (it.0.top, it.0.left));
+    for _pass in 0..3 {
+        let mut changed = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (a, b) = (items[i].0, items[j].0);
+                // 已按 top 排序，若 b.top >= a.bottom 则后续通常更靠下
+                if b.top >= a.bottom {
+                    continue;
+                }
+                let h_overlap = a.right.min(b.right) - a.left.max(b.left);
+                if h_overlap <= 4 {
+                    continue;
+                }
+                let v_overlap = a.bottom.min(b.bottom) - a.top.max(b.top);
+                if v_overlap <= 0 {
+                    continue;
+                }
+                let ha = (a.bottom - a.top).max(2);
+                let hb = (b.bottom - b.top).max(2);
+                let min_h = ha.min(hb);
+                // 仅处理轻中度垂直侵占（避免误拆真正完全嵌套的盒子）
+                if v_overlap < min_h * 7 / 10 {
                     let mid = (a.bottom + b.top) / 2;
-                    items[i].0.bottom = mid.max(a.top + 8);
-                    items[j].0.top = (mid + 1).min(b.bottom - 8);
-                } else {
-                    let mid = (b.bottom + a.top) / 2;
-                    items[j].0.bottom = mid.max(b.top + 8);
-                    items[i].0.top = (mid + 1).min(a.bottom - 8);
+                    let new_ab = mid.clamp(a.top + 1, a.bottom - 1);
+                    let new_bt = (mid + 1).clamp(b.top + 1, b.bottom - 1);
+                    if new_ab != a.bottom || new_bt != b.top {
+                        items[i].0.bottom = new_ab;
+                        items[j].0.top = new_bt;
+                        changed = true;
+                    }
                 }
             }
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -1167,10 +1209,43 @@ mod tests {
     #[test]
     fn resolve_vertical_overlaps_splits_touching_rows_at_midpoint() {
         let mut items = vec![
-            (RECT { left: 10, top: 10, right: 200, bottom: 34 }, 0, "a"),
             (RECT { left: 10, top: 26, right: 220, bottom: 50 }, 1, "b"),
+            (RECT { left: 10, top: 10, right: 200, bottom: 34 }, 0, "a"),
         ];
         resolve_vertical_overlaps(&mut items);
         assert!(items[0].0.bottom < items[1].0.top);
+
+        // 矮卡片（高 12px < 16px）绝不出现 top >= bottom 倒挂
+        let mut tiny = vec![
+            (RECT { left: 0, top: 0, right: 100, bottom: 12 }, 0, "x"),
+            (RECT { left: 0, top: 8, right: 100, bottom: 20 }, 1, "y"),
+        ];
+        resolve_vertical_overlaps(&mut tiny);
+        for (rc, _, _) in &tiny {
+            assert!(rc.top < rc.bottom, "inverted rect: {:?}", rc);
+        }
+        assert!(tiny[0].0.bottom <= tiny[1].0.top);
+    }
+
+    #[test]
+    fn draw_rounded_card_fast_path_matches_interior_fill() {
+        let (cw, ch) = (40i32, 30i32);
+        let mut canvas = vec![0u8; (cw * ch * 4) as usize];
+        draw_rounded_card(
+            &mut canvas,
+            cw,
+            ch,
+            RECT { left: 4, top: 4, right: 36, bottom: 26 },
+            5.0,
+            [240, 244, 248],
+            255,
+            Some(([200, 200, 200], 80)),
+        );
+        // 中心像素应被实心填充
+        let off = ((15 * cw + 20) * 4) as usize;
+        assert_eq!(&canvas[off..off + 4], &[248, 244, 240, 255]);
+        // 卡片外角应保持完全透明
+        let corner = ((4 * cw + 4) * 4) as usize;
+        assert_eq!(canvas[corner + 3], 0);
     }
 }

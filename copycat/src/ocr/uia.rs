@@ -311,14 +311,16 @@ unsafe fn elem_text(
         }
     }
     // 2) 文本模式（Chromium 文本块 / 文档查看器）：
-    //    仅在控件几乎完全落在选区内（>= 0.90）时才整段读取，且限制长度避免超大文档卡顿。
+    //    仅在控件几乎完全落在选区内（>= 0.90）时才整段读取；若触及 4096 字符上限则说明可能被截断，
+    //    不标记为 complete（回退遍历子节点以免静默丢失 4097+ 字符）。
     if inside_ratio >= 0.90 {
         if let Ok(tp) = elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
             if let Ok(range) = tp.DocumentRange() {
-                if let Ok(t) = range.GetText(4096) {
+                const TEXT_PATTERN_CAP: usize = 4096;
+                if let Ok(t) = range.GetText(TEXT_PATTERN_CAP as i32) {
                     let s = bstr_string(&t);
                     let trimmed = s.trim();
-                    if !trimmed.is_empty() && trimmed.contains('\n') {
+                    if !trimmed.is_empty() && trimmed.contains('\n') && s.chars().count() < TEXT_PATTERN_CAP {
                         return Some((trimmed.to_string(), true));
                     }
                 }
@@ -374,7 +376,8 @@ fn build_text(pieces: &mut Vec<Piece>) -> String {
     pieces.retain(|p| !p.text.trim().is_empty());
 
     fn norm(s: &str) -> String {
-        s.chars().filter(|c| !c.is_whitespace()).collect()
+        // 仅折叠连续空白为单个空格，避免把 `"A B"` 与 `"AB"` 误判为重复
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
     // 第 1 步：父子重复去重（预计算 norm，避免 O(N^2) 重复分配）

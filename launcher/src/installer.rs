@@ -55,7 +55,9 @@ fn main() {
     }
 
     // 3) 启动主程序
-    let _ = Command::new(&main_exe).current_dir(&target).spawn();
+    if let Err(e) = Command::new(&main_exe).current_dir(&target).spawn() {
+        errs.push_str(&format!("启动主程序失败: {e}\n"));
+    }
 
     if errs.is_empty() {
         splash::info_box("CopyCat 安装完成！\n\n已创建桌面快捷方式和开始菜单项，并已启动。\n卸载：Windows 设置 → 应用 → 已安装的应用 → CopyCat。");
@@ -90,7 +92,7 @@ fn create_shortcut(lnk: &Path, exe: &Path, dir: &Path, desc: &str) -> Result<(),
         link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0).map_err(|e| e.to_string())?;
         let pf: IPersistFile = link.cast().map_err(|e| e.to_string())?;
         if let Some(p) = lnk.parent() {
-            let _ = fs::create_dir_all(p);
+            fs::create_dir_all(p).map_err(|e| format!("创建快捷方式目录失败: {e}"))?;
         }
         let lnk_w = wide(&lnk.display().to_string());
         pf.Save(PCWSTR(lnk_w.as_ptr()), true).map_err(|e| e.to_string())?;
@@ -107,7 +109,10 @@ fn create_shortcuts(exe: &Path, dir: &Path) -> Result<(), String> {
             desktop = alt;
         }
     }
-    create_shortcut(&desktop.join("CopyCat.lnk"), exe, dir, "CopyCat 屏幕取字")?;
+    let mut errs = Vec::new();
+    if let Err(e) = create_shortcut(&desktop.join("CopyCat.lnk"), exe, dir, "CopyCat 屏幕取字") {
+        errs.push(format!("桌面: {e}"));
+    }
     if let Ok(appdata) = std::env::var("APPDATA") {
         let sm = PathBuf::from(appdata)
             .join("Microsoft")
@@ -115,9 +120,15 @@ fn create_shortcuts(exe: &Path, dir: &Path) -> Result<(), String> {
             .join("Start Menu")
             .join("Programs")
             .join("CopyCat.lnk");
-        let _ = create_shortcut(&sm, exe, dir, "CopyCat 屏幕取字");
+        if let Err(e) = create_shortcut(&sm, exe, dir, "CopyCat 屏幕取字") {
+            errs.push(format!("开始菜单: {e}"));
+        }
     }
-    Ok(())
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
 }
 
 // ---------------------------------------------------------------- 卸载信息

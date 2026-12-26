@@ -4,6 +4,26 @@
 
 ---
 
+## [v1.1.1] - 2026-12-26（本地已验证 · 未推送）
+- **修复（静态源码审阅核实项）**：
+  - `launcher/src/payload.rs`：V1/V2 footer 改用 `checked_add`/`checked_sub` 防溢出；`extract()` 拒绝非法路径/符号链接/硬链接/非普通文件（不再 `continue` 静默跳过），并逐级检查目标目录重解析点/符号链接防路径穿越；
+  - `launcher/src/installer.rs`：不再忽略 `spawn()`、开始菜单快捷方式及 `create_dir_all()` 错误，统一汇总至完成提示；
+  - `copycat/src/ocr/native/mod.rs`：`split_wide_crop_ranges()` 改为仅在真实低墨迹空白谷底切段（窄窗无谷底时适度扩窗，全段无空白时保留整行），避免劈开窄字符或连字符；
+  - `copycat/src/ocr/uia.rs`：`GetText(4096)` 触及上限时不再误标 `complete=true`（回退遍历子节点防止静默丢失 4097+ 字符）；`norm()` 改为折叠连续空白为单空格，避免将 `"A B"` 与 `"AB"` 误判为重复；
+  - `copycat/src/ui/translate_overlay.rs`：移除 `DT_END_ELLIPSIS` 省略号截断（最小字号仍放不下时跳过覆盖并保留原图+日志）；`resolve_vertical_overlaps()` 按 `top` 排序、安全 clamp（修复高 `< 16px` 卡片倒挂）并多轮收敛；补 `checked_bgra_len()` 校验；圆角卡片内侧实心区跳过逐像素 `sqrt`（无损加速）；
+  - `copycat/src/ocr/winocr.rs`：超 `MaxImageDimension` 内部缩小后将词框坐标按 `orig / scaled` 映射回调用帧；
+  - `copycat/src/capture/mod.rs`：统一 `checked_bgra_len()`（防 `w * h * 4` 溢出及超 40M 像素分配）；修复 `capture_by_printwindow()` 中 **2 处** GDI 句柄泄漏（`mem/bmp` 与 `wmem/wbmp` 失败分支）；
+  - `copycat/src/input/{rawinput,hook}.rs`：`rawinput::register()` 复位状态，且 `hook::tick()` 连续 3 拍检测到物理 Alt 已释放时一并清除 `HOOK_ALT` 与 `rawinput::ALT_DOWN`，消除 UAC 切换丢 key-up 死锁；
+  - `copycat/src/ocr/ai.rs` + `pipeline.rs`：`cache_key` 纳入规范化 `base_url` 与提示词版本并保留换行语义；`cache_get` 改为真 LRU；仅对 `408/409/425/429/5xx` 及网络/超时瞬时错误退避重试（`400/401/403/404` 快速失败）；支持解包带 `note` 等元字段的包装 JSON；新增 `omitted_count` 并如实提示部分未译出段落；
+  - `copycat/src/ocr/blocks.rs`：底色中位采样外扩至框外 2px 环带，减轻边缘笔画干扰。
+- **验证（全部通过）**：`copycat` **`61` 单测** + `launcher` **`4` 单测（×2 二进制）**（均 0 警告）+ **`20` 用例 OCR 回归（`--release`，20/20 `drop=0`）** + `node --check main.js` + **`23/23` E2E** + `e2e_overlay.png` 视觉核验。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`a4976b85a0be2b1af0f481b09e426eedfcc5d04845224e47126973b050c5daf8`
+  - `CopyCat-Setup.exe`：`680b759849ec98e70f5fb94761678dfa7aedeb7c63578a606d8abc2b0e53997c`
+  - Payload `CCPAYL2`：`1a53681a45abebb5ae449dd2282b19889395f72b9634884fabdcea680bbb6c01`
+
+---
+
 ## [v1.1.0] - 2026-12-25（当前最新）
 - **新增（模式 A · 图内原位翻译覆盖层）**：
   - 默认热键 `Alt+T`（`hotkey_translate`）与托盘菜单「译 图内翻译（原位覆盖）」/「✕ 关闭译文覆盖层」，**不污染剪贴板与历史**；

@@ -269,24 +269,47 @@ fn split_wide_crop_ranges(rgb: &[u8], w: usize, h: usize, max_seg_src_w: usize) 
     let mut ranges = Vec::new();
     let mut start = 0usize;
     let search_win = (max_seg_src_w / 5).max(24);
+    // 真实空白谷底判定阈值：优先 3 列全空（score == 0），最多容忍极轻微抗锯齿噪点
+    let max_valley_score = (h as u32 / 10).clamp(1, 3);
+    let max_center_ink = (h as u32 / 16).min(1);
     while w - start > max_seg_src_w {
         let target = start + max_seg_src_w;
-        let lo = target.saturating_sub(search_win).max(start + max_seg_src_w / 2);
-        let hi = (target + 16).min(w.saturating_sub(16));
-        let mut best_x = target.min(w);
-        let mut best_score = u32::MAX;
-        if lo < hi {
-            // 优先选连续 3 列墨迹最少的空白谷底（避免劈开单个字母）
+        let find_valley = |lo: usize, hi: usize| -> Option<usize> {
+            if lo >= hi {
+                return None;
+            }
+            let mut best_x = None;
+            let mut best_score = u32::MAX;
             for x in lo..hi {
-                let score = col_ink[x.saturating_sub(1)] + col_ink[x] + col_ink[(x + 1).min(w - 1)];
-                if score < best_score {
+                let c_ink = col_ink[x];
+                if c_ink > max_center_ink {
+                    continue;
+                }
+                let score = col_ink[x.saturating_sub(1)] + c_ink + col_ink[(x + 1).min(w - 1)];
+                if score <= max_valley_score && score < best_score {
                     best_score = score;
-                    best_x = x;
+                    best_x = Some(x);
+                    if score == 0 {
+                        // 从右向左也可；此处取首个纯空谷底后再向右取靠目标最近的一个
+                    }
                 }
             }
-        }
+            best_x
+        };
+        let lo = target.saturating_sub(search_win).max(start + max_seg_src_w / 2);
+        let hi = (target + 16).min(w.saturating_sub(16));
+        let chosen = find_valley(lo, hi).or_else(|| {
+            // 窄窗口未找到真谷底时适度扩窗，避免在字符/连字符中间硬切
+            let wide_lo = (start + max_seg_src_w / 3).max(start + 16);
+            let wide_hi = (target + search_win / 2).min(w.saturating_sub(16));
+            find_valley(wide_lo, wide_hi)
+        });
+        let Some(best_x) = chosen else {
+            // 整段连续无空白谷底：宁可保留整行也不劈开字符/连字符
+            break;
+        };
         if best_x <= start + 8 {
-            best_x = target.min(w);
+            break;
         }
         ranges.push((start, best_x));
         start = best_x;
@@ -881,5 +904,36 @@ mod tests {
             serde_json::to_string_pretty(&serde_json::json!({"backend": backend_name(), "results": results})).unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn split_wide_crop_never_slices_solid_ink_but_splits_real_gap() {
+        let (w, h) = (320usize, 24usize);
+        // 1) 全列有墨迹：不得从字符/连字符中间硬切
+        let mut solid = vec![255u8; w * h * 3];
+        for x in 0..w {
+            for y in 4..20 {
+                let i = (y * w + x) * 3;
+                solid[i] = 20;
+                solid[i + 1] = 20;
+                solid[i + 2] = 20;
+            }
+        }
+        assert_eq!(split_wide_crop_ranges(&solid, w, h, 200), vec![(0, w)]);
+
+        // 2) 在 x=175..190 处留真实空白谷底：应在该谷底切开
+        let mut gapped = solid.clone();
+        for x in 175..190 {
+            for y in 0..h {
+                let i = (y * w + x) * 3;
+                gapped[i] = 255;
+                gapped[i + 1] = 255;
+                gapped[i + 2] = 255;
+            }
+        }
+        let segs = split_wide_crop_ranges(&gapped, w, h, 200);
+        assert_eq!(segs.len(), 2);
+        assert!(segs[0].1 >= 175 && segs[0].1 < 190, "split at {:?}", segs);
+        assert_eq!(segs[1], (segs[0].1, w));
     }
 }

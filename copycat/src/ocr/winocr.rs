@@ -124,7 +124,9 @@ pub fn recognize(frame: &Frame, preferred_lang: &str) -> Result<OcrOutput, Strin
     let engine = build_engine(preferred_lang)
         .ok_or_else(|| "系统里没有可用的 OCR 语言包（需要设置→时间和语言→语言→中文的「光学字符识别」）".to_string())?;
 
-    // 引擎有最大尺寸限制，超了就等比缩小
+    // 引擎有最大尺寸限制，超了就等比缩小，并记录坐标映射系数以便还原回传入帧坐标系
+    let orig_w = frame.width.max(1) as f32;
+    let orig_h = frame.height.max(1) as f32;
     let max_dim = { OcrEngine::MaxImageDimension() }.unwrap_or(4096) as f32;
     let mut f = frame.clone();
     let longest = f.width.max(f.height) as f32;
@@ -132,6 +134,8 @@ pub fn recognize(frame: &Frame, preferred_lang: &str) -> Result<OcrOutput, Strin
         let s = max_dim / longest;
         f = f.upscale(s * 0.98);
     }
+    let coord_sx = orig_w / f.width.max(1) as f32;
+    let coord_sy = orig_h / f.height.max(1) as f32;
 
     
         let buffer = CryptographicBuffer::CreateFromByteArray(&f.bgra)
@@ -190,10 +194,10 @@ pub fn recognize(frame: &Frame, preferred_lang: &str) -> Result<OcrOutput, Strin
 
             out.push(OcrLine {
                 text,
-                left: l,
-                top: t,
-                right: r,
-                bottom: b,
+                left: l * coord_sx,
+                top: t * coord_sy,
+                right: r * coord_sx,
+                bottom: b * coord_sy,
             });
         }
 

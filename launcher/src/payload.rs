@@ -46,13 +46,19 @@ pub fn payload_info(exe: &Path) -> Option<PayloadInfo> {
             let raw_size = u64::from_le_bytes(foot[8..16].try_into().ok()?);
             let mut sha = [0u8; 32];
             sha.copy_from_slice(&foot[16..48]);
-            if plen > 0 && plen + FOOTER_V2_LEN <= len {
-                return Some(PayloadInfo {
-                    offset: len - FOOTER_V2_LEN - plen,
-                    plen,
-                    raw_size,
-                    sha256: Some(sha),
-                });
+            if plen > 0 {
+                if let Some(end) = plen.checked_add(FOOTER_V2_LEN) {
+                    if end <= len {
+                        if let Some(offset) = len.checked_sub(end) {
+                            return Some(PayloadInfo {
+                                offset,
+                                plen,
+                                raw_size,
+                                sha256: Some(sha),
+                            });
+                        }
+                    }
+                }
             }
             return None;
         }
@@ -64,13 +70,19 @@ pub fn payload_info(exe: &Path) -> Option<PayloadInfo> {
         if &foot[16..24] == MAGIC_V1 {
             let plen = u64::from_le_bytes(foot[0..8].try_into().ok()?);
             let raw_size = u64::from_le_bytes(foot[8..16].try_into().ok()?);
-            if plen > 0 && plen + FOOTER_V1_LEN <= len {
-                return Some(PayloadInfo {
-                    offset: len - FOOTER_V1_LEN - plen,
-                    plen,
-                    raw_size,
-                    sha256: None,
-                });
+            if plen > 0 {
+                if let Some(end) = plen.checked_add(FOOTER_V1_LEN) {
+                    if end <= len {
+                        if let Some(offset) = len.checked_sub(end) {
+                            return Some(PayloadInfo {
+                                offset,
+                                plen,
+                                raw_size,
+                                sha256: None,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -110,12 +122,93 @@ pub fn extract(
         f.seek(SeekFrom::Start(info.offset))?;
     }
 
+    fn is_reparse_or_symlink(md: &fs::Metadata) -> bool {
+        if md.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ensure_no_reparse(path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(md) => {
+                if is_reparse_or_symlink(&md) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("拒绝写入符号链接或重解析点: {}", path.display()),
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn ensure_safe_chain(root: &Path, canon_root: &Path, rel: &Path, is_dir: bool) -> io::Result<std::path::PathBuf> {
+        let mut cur = root.to_path_buf();
+        let comps: Vec<&std::ffi::OsStr> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
+                Component::CurDir => None,
+                _ => None,
+            })
+            .collect();
+        let parent_len = if is_dir { comps.len() } else { comps.len().saturating_sub(1) };
+        for s in &comps[..parent_len] {
+            cur.push(s);
+            ensure_no_reparse(&cur)?;
+            if !cur.exists() {
+                fs::create_dir(&cur)?;
+            } else if !fs::symlink_metadata(&cur)?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("路径冲突（期望目录）: {}", cur.display()),
+                ));
+            }
+            let canon_dir = fs::canonicalize(&cur)?;
+            if !canon_dir.starts_with(canon_root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("检测到越界目录: {}", cur.display()),
+                ));
+            }
+        }
+        if !is_dir {
+            if let Some(last) = comps.last() {
+                cur.push(last);
+                ensure_no_reparse(&cur)?;
+                if cur.exists() && fs::symlink_metadata(&cur)?.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("路径冲突（期望文件）: {}", cur.display()),
+                    ));
+                }
+            }
+        }
+        Ok(cur)
+    }
+
+    // 解压前确保 target 本身不是符号链接/重解析点
+    ensure_no_reparse(target)?;
     // 清理旧版残留（例如从 Python 版升级到原生 ONNX 版时释放 ~70MB 旧 engine/python）
     let old_engine = target.join("engine");
-    if old_engine.is_dir() {
-        let _ = fs::remove_dir_all(&old_engine);
+    if let Ok(md) = fs::symlink_metadata(&old_engine) {
+        if md.is_dir() && !is_reparse_or_symlink(&md) {
+            let _ = fs::remove_dir_all(&old_engine);
+        }
     }
     fs::create_dir_all(target)?;
+    let canon_root = fs::canonicalize(target)?;
 
     let limited = f.take(info.plen);
     let gz = GzDecoder::new(limited);
@@ -125,19 +218,37 @@ pub fn extract(
     let mut written: u64 = 0;
     for entry in ar.entries()? {
         let mut e = entry?;
+        let et = e.header().entry_type();
+        let is_dir = et.is_dir();
+        let is_file = et.is_file();
+        if !is_dir && !is_file {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("安装包包含非法条目类型（拒绝链接/特殊文件）: {et:?}"),
+            ));
+        }
         let p = e.path()?.to_path_buf();
-        if p.components()
-            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-        {
-            continue;
+        let has_bad = p
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir));
+        if has_bad {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("安装包包含非法路径: {}", p.display()),
+            ));
         }
-        let out = target.join(&p);
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent)?;
+        let has_normal = p.components().any(|c| matches!(c, Component::Normal(_)));
+        if !has_normal {
+            if is_dir {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "安装包包含空文件路径",
+            ));
         }
-        if e.header().entry_type().is_dir() {
-            fs::create_dir_all(&out)?;
-        } else {
+        let out = ensure_safe_chain(target, &canon_root, &p, is_dir)?;
+        if is_file {
             let mut w = File::create(&out)?;
             written += io::copy(&mut e, &mut w)?;
             let pct = ((written as f64 / total as f64) * 100.0).min(99.0) as u32;
@@ -326,6 +437,119 @@ mod tests {
         let err = extract(&fake_exe, &info, &target, |_| {}).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footer_rejects_overflow_and_zero_plen() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("cc_footer_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let make_fake = |name: &str, plen: u64, magic: &[u8; 8]| {
+            let p = dir.join(name);
+            let mut f = File::create(&p).unwrap();
+            f.write_all(b"MZ12345678").unwrap();
+            f.write_all(&plen.to_le_bytes()).unwrap();
+            f.write_all(&0u64.to_le_bytes()).unwrap();
+            if magic == MAGIC_V2 {
+                f.write_all(&[0u8; 32]).unwrap();
+            }
+            f.write_all(magic).unwrap();
+            p
+        };
+        assert!(payload_info(&make_fake("v2_max.exe", u64::MAX, MAGIC_V2)).is_none());
+        assert!(payload_info(&make_fake("v2_zero.exe", 0, MAGIC_V2)).is_none());
+        assert!(payload_info(&make_fake("v2_big.exe", 11, MAGIC_V2)).is_none());
+        assert!(payload_info(&make_fake("v1_max.exe", u64::MAX, MAGIC_V1)).is_none());
+        assert!(payload_info(&make_fake("v1_zero.exe", 0, MAGIC_V1)).is_none());
+        let ok = payload_info(&make_fake("v2_ok.exe", 10, MAGIC_V2)).expect("valid footer");
+        assert_eq!(ok.offset, 0);
+        assert_eq!(ok.plen, 10);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_rejects_traversal_and_links_but_allows_valid_tree() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("cc_slip_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pack_and_run = |name: &str, build: &dyn Fn(&mut tar::Builder<GzEncoder<Vec<u8>>>)| -> io::Result<()> {
+            let enc = GzEncoder::new(Vec::new(), Compression::fast());
+            let mut ar = tar::Builder::new(enc);
+            build(&mut ar);
+            let payload = ar.into_inner().unwrap().finish().unwrap();
+            let mut hasher = Sha256::new();
+            hasher.update(&payload);
+            let sha = hasher.finalize();
+            let exe = dir.join(format!("{name}.exe"));
+            let mut f = File::create(&exe).unwrap();
+            f.write_all(b"MZ").unwrap();
+            f.write_all(&payload).unwrap();
+            f.write_all(&(payload.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&(payload.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&sha).unwrap();
+            f.write_all(MAGIC_V2).unwrap();
+            drop(f);
+            let info = payload_info(&exe).unwrap();
+            extract(&exe, &info, &dir.join(format!("out_{name}")), |_| {})
+        };
+
+        // 1) ../ escape（直接手工构造恶意 tar 头，绕过 Builder 自身校验）
+        let e1 = pack_and_run("dotdot", &|ar| {
+            let data = b"bad";
+            let mut h = tar::Header::new_gnu();
+            let path = b"models/../../outside.txt";
+            let raw = h.as_mut_bytes();
+            raw[..path.len()].copy_from_slice(path);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            let w = ar.get_mut();
+            w.write_all(h.as_bytes()).unwrap();
+            let mut block = [0u8; 512];
+            block[..data.len()].copy_from_slice(data);
+            w.write_all(&block).unwrap();
+        }).unwrap_err();
+        assert_eq!(e1.kind(), io::ErrorKind::InvalidData);
+        assert!(!dir.join("outside.txt").exists());
+
+        // 2) symlink entry
+        let e2 = pack_and_run("symlink", &|ar| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            ar.append_link(&mut h, "evil_link", "..").unwrap();
+        }).unwrap_err();
+        assert_eq!(e2.kind(), io::ErrorKind::InvalidData);
+
+        // 3) hardlink entry
+        let e3 = pack_and_run("hardlink", &|ar| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Link);
+            h.set_size(0);
+            h.set_mode(0o644);
+            ar.append_link(&mut h, "evil_hard", "target.txt").unwrap();
+        }).unwrap_err();
+        assert_eq!(e3.kind(), io::ErrorKind::InvalidData);
+
+        // 4) valid nested file
+        pack_and_run("valid", &|ar| {
+            let data = b"hello-onnx";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            ar.append_data(&mut h, "./models/a.onnx", &data[..]).unwrap();
+        }).expect("valid archive extracts");
+        assert_eq!(fs::read(dir.join("out_valid").join("models").join("a.onnx")).unwrap(), b"hello-onnx");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

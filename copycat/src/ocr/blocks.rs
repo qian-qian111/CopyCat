@@ -306,16 +306,21 @@ fn sample_ring_median_bg(frame: &Frame, x1: i32, y1: i32, x2: i32, y2: i32) -> [
     };
     let step_x = ((x2 - x1) / 24).max(1);
     let step_y = ((y2 - y1) / 16).max(1);
-    let mut x = x1;
-    while x < x2 {
-        push_px(x, y1);
-        push_px(x, y2 - 1);
+    // 优先在框外 2px 环带采样，避免紧贴文本框边缘的笔画干扰底色中位数
+    let ox1 = (x1 - 2).max(0);
+    let oy1 = (y1 - 2).max(0);
+    let ox2 = (x2 + 2).min(w);
+    let oy2 = (y2 + 2).min(h);
+    let mut x = ox1;
+    while x < ox2 {
+        push_px(x, oy1);
+        push_px(x, oy2 - 1);
         x += step_x;
     }
-    let mut y = y1;
-    while y < y2 {
-        push_px(x1, y);
-        push_px(x2 - 1, y);
+    let mut y = oy1;
+    while y < oy2 {
+        push_px(ox1, y);
+        push_px(ox2 - 1, y);
         y += step_y;
     }
     if rs.is_empty() {

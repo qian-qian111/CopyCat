@@ -13,41 +13,71 @@ use base64::Engine;
 use serde::Deserialize;
 
 const TRANS_CACHE_MAX: usize = 512;
+const TRANS_PROMPT_VER: &str = "p2";
 
 struct TransCache {
     map: HashMap<String, String>,
     order: VecDeque<String>,
 }
 
+impl TransCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<String> {
+        let val = self.map.get(key).cloned()?;
+        // 真正 LRU：命中时将键移至队尾
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.to_string());
+        }
+        Some(val)
+    }
+
+    fn put(&mut self, key: String, val: String) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.clone());
+            self.map.insert(key, val);
+            return;
+        }
+        while self.order.len() >= TRANS_CACHE_MAX {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
+
 static TRANS_CACHE: Mutex<Option<TransCache>> = Mutex::new(None);
 
-fn cache_key(model: &str, target: &str, text: &str) -> String {
-    let norm = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("{model}|{target}|{norm}")
+fn cache_key(base_url: &str, model: &str, target: &str, text: &str) -> String {
+    let ep = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    // 保留换行语义（避免代码/多行列表与单行误合并），仅折叠每行内部连续水平空白
+    let norm = text
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{TRANS_PROMPT_VER}|{ep}|{model}|{target}|{norm}")
 }
 
 fn cache_get(key: &str) -> Option<String> {
-    let g = TRANS_CACHE.lock().ok()?;
-    g.as_ref()?.map.get(key).cloned()
+    let mut g = TRANS_CACHE.lock().ok()?;
+    g.as_mut()?.get(key)
 }
 
 fn cache_put(key: String, val: String) {
     if let Ok(mut g) = TRANS_CACHE.lock() {
-        let c = g.get_or_insert_with(|| TransCache {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        });
-        if c.map.contains_key(&key) {
-            c.map.insert(key, val);
-            return;
-        }
-        while c.order.len() >= TRANS_CACHE_MAX {
-            if let Some(old) = c.order.pop_front() {
-                c.map.remove(&old);
-            }
-        }
-        c.order.push_back(key.clone());
-        c.map.insert(key, val);
+        g.get_or_insert_with(TransCache::new).put(key, val);
     }
 }
 
@@ -65,7 +95,24 @@ pub struct BatchTranslateResult {
     pub texts: Vec<String>,
     pub cache_hits: usize,
     pub sent_count: usize,
+    pub omitted_count: usize,
     pub model: String,
+}
+
+fn is_retryable_status(code: u16) -> bool {
+    matches!(code, 408 | 409 | 425 | 429 | 500..=599)
+}
+
+fn is_retryable_error(msg: &str) -> bool {
+    if let Some(rest) = msg.strip_prefix("翻译接口返回 ") {
+        if let Some(code_str) = rest.split(':').next() {
+            if let Ok(code) = code_str.trim().parse::<u16>() {
+                return is_retryable_status(code);
+            }
+        }
+    }
+    // 非 HTTP 状态错误（超时/断连/瞬时 JSON 解析问题）允许重试一次
+    true
 }
 
 #[derive(Deserialize)]
@@ -338,6 +385,7 @@ pub fn translate_blocks_with_stats(
             texts: Vec::new(),
             cache_hits: 0,
             sent_count: 0,
+            omitted_count: 0,
             model,
         });
     }
@@ -345,6 +393,7 @@ pub fn translate_blocks_with_stats(
         return Err("未配置翻译接口（在设置里填 API Key 或改用本地 Ollama）".into());
     }
 
+    let base = cfg.ai_base_url.trim().trim_end_matches('/');
     let mut out = vec![String::new(); texts.len()];
     let mut cache_hits = 0usize;
     // 批内去重：相同归一化文本只发一次（例如论文里出现 4 次的 Google Brain），译完回填全部位置
@@ -354,7 +403,7 @@ pub fn translate_blocks_with_stats(
     let mut uid_slots: Vec<Vec<usize>> = Vec::new();
 
     for (i, t) in texts.iter().enumerate() {
-        let k = cache_key(&model, target, t);
+        let k = cache_key(base, &model, target, t);
         if let Some(hit) = cache_get(&k) {
             out[i] = hit;
             cache_hits += 1;
@@ -374,13 +423,13 @@ pub fn translate_blocks_with_stats(
             texts: out,
             cache_hits,
             sent_count: 0,
+            omitted_count: 0,
             model,
         });
     }
 
     const CHUNK_SIZE: usize = 7;
     const MAX_WORKERS: usize = 2;
-    let base = cfg.ai_base_url.trim().trim_end_matches('/');
     let url = format!("{base}/chat/completions");
     let api_key = cfg.ai_api_key.trim().to_string();
     let target_name = if target == "en" { "English" } else { "简体中文" };
@@ -444,8 +493,18 @@ pub fn translate_blocks_with_stats(
                 }
             }
         }
-        // 对瞬时失败分片（如免费档 429 限流）顺序退避重试一次，避免局部段落漏翻
+        // 仅对瞬时失败分片（408/409/425/429/5xx/超时/解析抖动）退避重试一次；400/401/403/404 直接跳过省时
         for (off, chunk, err) in failed_chunks {
+            if !is_retryable_error(&err) {
+                crate::core::log::log(&format!(
+                    "translate chunk non-retryable error (off={off}, len={}): {err}",
+                    chunk.len()
+                ));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
             std::thread::sleep(std::time::Duration::from_millis(380));
             match request_indexed_chunk(&url, &api_key, &model, chunk, target_name) {
                 Ok(items) => {
@@ -476,14 +535,18 @@ pub fn translate_blocks_with_stats(
     }
 
     let sent_count = unique_texts.len();
+    let mut omitted_count = 0usize;
     for uid in 0..unique_texts.len() {
         let val = match merged[uid].take() {
             Some(tr) if !tr.trim().is_empty() => {
                 cache_put(unique_keys[uid].clone(), tr.clone());
                 tr
             }
-            // 模型漏回某项时保留原文（覆盖层会跳过不变项，不破坏整页译文）
-            _ => unique_texts[uid].clone(),
+            // 模型漏回某项时保留原文（同时计数供 UI 如实提示，不破坏整页译文）
+            _ => {
+                omitted_count += uid_slots[uid].len();
+                unique_texts[uid].clone()
+            }
         };
         for &slot in &uid_slots[uid] {
             out[slot] = val.clone();
@@ -493,6 +556,7 @@ pub fn translate_blocks_with_stats(
         texts: out,
         cache_hits,
         sent_count,
+        omitted_count,
         model,
     })
 }
@@ -570,11 +634,26 @@ fn parse_indexed_translations(raw: &str, expected: usize) -> Result<Vec<Option<S
     if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
         if e > s {
             if let Some(mut obj) = parse_map(&cleaned[s..=e]) {
-                // 若模型多包了一层 {"translations": {...}} 或 {"result": [...]}，自动解包
-                if obj.len() == 1 {
-                    let only_key = obj.keys().next().cloned().unwrap_or_default();
-                    let is_num_key = only_key.trim().parse::<usize>().is_ok();
-                    if !is_num_key {
+                // 若模型多包了一层 {"translations": {...}}（即便附带 note 等元字段）或 {"result": [...]}，自动解包
+                let has_top_num_key = obj.keys().any(|k| k.trim().parse::<usize>().is_ok());
+                if !has_top_num_key {
+                    let nested_num_maps: Vec<String> = obj
+                        .iter()
+                        .filter_map(|(k, v)| match v {
+                            serde_json::Value::Object(m)
+                                if m.keys().any(|ik| ik.trim().parse::<usize>().is_ok()) =>
+                            {
+                                Some(k.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if nested_num_maps.len() == 1 {
+                        if let Some(serde_json::Value::Object(m)) = obj.remove(&nested_num_maps[0]) {
+                            obj = m;
+                        }
+                    } else if obj.len() == 1 {
+                        let only_key = obj.keys().next().cloned().unwrap_or_default();
                         if let Some(inner) = obj.remove(&only_key) {
                             match inner {
                                 serde_json::Value::Object(m) => obj = m,
@@ -847,18 +926,49 @@ mod tests {
     }
 
     #[test]
-    fn effective_model_prefers_translate_model_and_cache_normalizes_ws() {
+    fn effective_model_prefers_translate_model_and_cache_preserves_scope() {
         let mut cfg = crate::core::config::Config::default();
         cfg.ai_model = "glm-4v-flash".into();
         assert_eq!(effective_translate_model(&cfg), "glm-4v-flash");
         cfg.translate_model = "  glm-4-flash  ".into();
         assert_eq!(effective_translate_model(&cfg), "glm-4-flash");
 
-        let k1 = cache_key("glm-4-flash", "zh", "Hello   world\nfoo");
-        let k2 = cache_key("glm-4-flash", "zh", "Hello world foo");
+        let k1 = cache_key("https://a.example/v1", "glm-4-flash", "zh", "Hello   world\nfoo");
+        let k2 = cache_key("https://a.example/v1", "glm-4-flash", "zh", "Hello world\nfoo");
+        let k_line = cache_key("https://a.example/v1", "glm-4-flash", "zh", "Hello world foo");
+        let k_ep = cache_key("https://b.example/v1", "glm-4-flash", "zh", "Hello world\nfoo");
         assert_eq!(k1, k2);
+        assert_ne!(k1, k_line); // 保留换行语义，避免与单行误合并
+        assert_ne!(k1, k_ep); // 不同服务商 endpoint 不复用
         cache_put(k1.clone(), "你好世界".into());
         assert_eq!(cache_get(&k2).as_deref(), Some("你好世界"));
+        assert_eq!(cache_get(&k_ep), None);
+
+        // 验证非瞬时 HTTP 状态不重试
+        assert!(!is_retryable_error("翻译接口返回 400: bad request"));
+        assert!(!is_retryable_error("翻译接口返回 401: unauthorized"));
+        assert!(!is_retryable_error("翻译接口返回 404: not found"));
+        assert!(is_retryable_error("翻译接口返回 429: rate limit"));
+        assert!(is_retryable_error("翻译接口返回 503: unavailable"));
+        assert!(is_retryable_error("翻译请求失败: timeout"));
+    }
+
+    #[test]
+    fn cache_get_updates_lru_order() {
+        let mut c = TransCache::new();
+        let mut keys = Vec::new();
+        for i in 0..TRANS_CACHE_MAX {
+            let k = cache_key("https://lru.test/v1", "m", "zh", &format!("item-{i}"));
+            c.put(k.clone(), format!("val-{i}"));
+            keys.push(k);
+        }
+        // 访问最老的 item-0，使其晋升为最新使用
+        assert_eq!(c.get(&keys[0]).as_deref(), Some("val-0"));
+        let extra = cache_key("https://lru.test/v1", "m", "zh", "item-new");
+        c.put(extra, "val-new".into());
+        // item-0 应仍在缓存中，item-1 被淘汰
+        assert_eq!(c.get(&keys[0]).as_deref(), Some("val-0"));
+        assert_eq!(c.get(&keys[1]), None);
     }
 
     #[test]
@@ -876,9 +986,9 @@ mod tests {
         assert_eq!(arr[0].as_deref(), Some("甲"));
         assert_eq!(arr[1].as_deref(), Some("乙"));
 
-        // 外层包裹字典、非零起始键、原始换行与尾逗号容错
+        // 外层包裹字典（含额外 note 元字段）、非零起始键、原始换行与尾逗号容错
         let wrapped = parse_indexed_translations(
-            "{\"translations\": {\"0\": \"摘要\n第一行\", \"1\": \"脚注\",}}",
+            "{\"translations\": {\"0\": \"摘要\n第一行\", \"1\": \"脚注\",}, \"note\": \"ok\"}",
             2,
         )
         .unwrap();

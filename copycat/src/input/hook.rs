@@ -264,17 +264,19 @@ pub fn uninstall_hook() {
 
 pub fn tick() {
     let alt = alt_down_now();
-    let raw_alt = crate::input::rawinput::alt_down();
     let st = STATE.load(Ordering::Relaxed);
 
-    // 防 UAC/安全桌面切窗漏掉 WM_KEYUP 导致 HOOK_ALT 卡死：连续 3 拍（~30ms）未按下则复位
-    if st == 0 && !alt && !raw_alt {
+    // 防 UAC/安全桌面切窗或设备重连漏掉 key-up 导致 HOOK_ALT 与 rawinput::ALT_DOWN 双双卡死：
+    // 连续 3 拍（~30ms）物理 Alt 已松开时一并复位两套状态
+    if st == 0 && !alt {
         if ALT_RELEASE_STREAK.fetch_add(1, Ordering::Relaxed) >= 2 {
             HOOK_ALT.store(false, Ordering::Relaxed);
+            crate::input::rawinput::clear_alt();
         }
     } else {
         ALT_RELEASE_STREAK.store(0, Ordering::Relaxed);
     }
+    let raw_alt = crate::input::rawinput::alt_down();
 
     if !ENABLED.load(Ordering::Relaxed) {
         if st != 0 {

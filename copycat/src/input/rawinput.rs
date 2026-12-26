@@ -61,6 +61,8 @@ pub fn register(hwnd: HWND) -> bool {
         ];
         let ok = RegisterRawInputDevices(&devices, std::mem::size_of::<RAWINPUTDEVICE>() as u32)
             .is_ok();
+        ALT_DOWN.store(false, Ordering::Relaxed);
+        RIGHT_DOWN.store(false, Ordering::Relaxed);
         READY.store(ok, Ordering::Relaxed);
         ok
     }
@@ -145,6 +147,10 @@ pub fn handle(lparam: LPARAM) -> bool {
 
 pub fn right_down() -> bool {
     RIGHT_DOWN.load(Ordering::Relaxed)
+}
+
+pub fn clear_alt() {
+    ALT_DOWN.store(false, Ordering::Relaxed);
 }
 
 

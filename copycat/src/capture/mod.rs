@@ -9,6 +9,22 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HGDIOBJ, SRCCOPY,
 };
 
+const MAX_CAPTURE_PIXELS: u64 = 40_000_000;
+
+/// 校验宽高并安全计算 BGRA 字节长度（防 `w * h * 4` 溢出及超大分配）。
+pub fn checked_bgra_len(w: i32, h: i32) -> Option<usize> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let pixels = (w as u64).checked_mul(h as u64)?;
+    if pixels > MAX_CAPTURE_PIXELS {
+        return None;
+    }
+    (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+}
+
 #[derive(Clone)]
 pub struct Frame {
     pub width: i32,
@@ -27,7 +43,10 @@ impl Frame {
         let nh = ((self.height as f32) * factor).round() as i32;
         let nw = nw.clamp(1, 8192);
         let nh = nh.clamp(1, 8192);
-        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        let Some(out_len) = checked_bgra_len(nw, nh) else {
+            return self.clone();
+        };
+        let mut out = vec![0u8; out_len];
         let sw = self.width as usize;
         let sh = self.height as usize;
 
@@ -71,9 +90,7 @@ impl Frame {
 /// 2. 如果结果"看起来是空的"（全黑/全单色），换 `PrintWindow(PW_RENDERFULLCONTENT)`
 ///    逐个窗口抓，把内容拼出来。这能抓到 BitBlt 抓不到的 DirectComposition 窗口。
 pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Option<Frame> {
-    if w <= 0 || h <= 0 {
-        return None;
-    }
+    checked_bgra_len(w, h)?;
     let f = capture_bitblt(x, y, w, h)?;
     // 检查画面是不是"空"的（几乎全黑 / 几乎纯色）
     if !looks_blank(&f) {
@@ -176,7 +193,8 @@ unsafe fn read_dib(mem: windows::Win32::Graphics::Gdi::HDC, bmp: windows::Win32:
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB.0;
 
-    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let buf_len = checked_bgra_len(w, h)?;
+    let mut buf = vec![0u8; buf_len];
     let lines = GetDIBits(
         mem,
         bmp,
@@ -234,7 +252,12 @@ fn capture_by_printwindow(x: i32, y: i32, w: i32, h: i32) -> Option<Frame> {
         let mem = CreateCompatibleDC(screen);
         let bmp = CreateCompatibleBitmap(screen, w, h);
         if mem.is_invalid() || bmp.is_invalid() {
-            let _ = DeleteDC(mem);
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+            }
+            if !mem.is_invalid() {
+                let _ = DeleteDC(mem);
+            }
             ReleaseDC(HWND(std::ptr::null_mut()), screen);
             return None;
         }
@@ -270,7 +293,12 @@ fn capture_by_printwindow(x: i32, y: i32, w: i32, h: i32) -> Option<Frame> {
             let wmem = CreateCompatibleDC(screen);
             let wbmp = CreateCompatibleBitmap(screen, ww, wh);
             if wmem.is_invalid() || wbmp.is_invalid() {
-                let _ = DeleteDC(wmem);
+                if !wbmp.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(wbmp.0));
+                }
+                if !wmem.is_invalid() {
+                    let _ = DeleteDC(wmem);
+                }
                 continue;
             }
             let wold = SelectObject(wmem, HGDIOBJ(wbmp.0));
@@ -373,5 +401,19 @@ pub fn virtual_screen() -> (i32, i32, i32, i32) {
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_bgra_len_guards_bounds_and_overflow() {
+        assert_eq!(checked_bgra_len(0, 10), None);
+        assert_eq!(checked_bgra_len(-1, 10), None);
+        assert_eq!(checked_bgra_len(i32::MAX, 2), None);
+        assert_eq!(checked_bgra_len(8000, 6000), None);
+        assert_eq!(checked_bgra_len(1920, 1080), Some(1920 * 1080 * 4));
     }
 }
