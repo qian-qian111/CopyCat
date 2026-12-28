@@ -3,11 +3,12 @@
 use super::det::RotBox;
 
 pub(crate) fn bgra_to_rgb(bgra: &[u8], w: usize, h: usize) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity(w * h * 3);
-    for px in bgra.chunks_exact(4).take(w * h) {
-        rgb.push(px[2]);
-        rgb.push(px[1]);
-        rgb.push(px[0]);
+    let n = w * h;
+    let mut rgb = vec![0u8; n * 3];
+    for (dst, px) in rgb.chunks_exact_mut(3).zip(bgra.chunks_exact(4).take(n)) {
+        dst[0] = px[2];
+        dst[1] = px[1];
+        dst[2] = px[0];
     }
     rgb
 }
@@ -16,24 +17,31 @@ pub(crate) fn resize_rgb_box(src: &[u8], sw: usize, sh: usize, dw: usize, dh: us
     let mut out = vec![0u8; dw * dh * 3];
     let sx_scale = sw as f32 / dw as f32;
     let sy_scale = sh as f32 / dh as f32;
+    let x_ranges: Vec<(usize, usize)> = (0..dw)
+        .map(|dx| {
+            let x0 = (dx as f32 * sx_scale).floor() as usize;
+            let x1 = (((dx + 1) as f32 * sx_scale).ceil() as usize).clamp(x0 + 1, sw);
+            (x0, x1)
+        })
+        .collect();
     for dy in 0..dh {
         let y0 = (dy as f32 * sy_scale).floor() as usize;
         let y1 = (((dy + 1) as f32 * sy_scale).ceil() as usize).clamp(y0 + 1, sh);
-        for dx in 0..dw {
-            let x0 = (dx as f32 * sx_scale).floor() as usize;
-            let x1 = (((dx + 1) as f32 * sx_scale).ceil() as usize).clamp(x0 + 1, sw);
+        let rows_cnt = (y1 - y0) as u32;
+        let dst_row = dy * dw * 3;
+        for (dx, &(x0, x1)) in x_ranges.iter().enumerate() {
             let mut sum = [0u32; 3];
-            let mut cnt = 0u32;
             for sy in y0..y1 {
+                let row_off = sy * sw * 3;
                 for sx in x0..x1 {
-                    let p = (sy * sw + sx) * 3;
+                    let p = row_off + sx * 3;
                     sum[0] += src[p] as u32;
                     sum[1] += src[p + 1] as u32;
                     sum[2] += src[p + 2] as u32;
-                    cnt += 1;
                 }
             }
-            let d = (dy * dw + dx) * 3;
+            let cnt = rows_cnt * (x1 - x0) as u32;
+            let d = dst_row + dx * 3;
             out[d] = (sum[0] / cnt) as u8;
             out[d + 1] = (sum[1] / cnt) as u8;
             out[d + 2] = (sum[2] / cnt) as u8;
@@ -46,26 +54,34 @@ pub(crate) fn resize_rgb_bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, d
     let mut out = vec![0u8; dw * dh * 3];
     let sx_scale = sw as f32 / dw as f32;
     let sy_scale = sh as f32 / dh as f32;
+    let x_lut: Vec<(usize, usize, f32, f32)> = (0..dw)
+        .map(|dx| {
+            let sx = (dx as f32 + 0.5) * sx_scale - 0.5;
+            let x0 = sx.floor().max(0.0) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+            (x0 * 3, x1 * 3, fx, 1.0 - fx)
+        })
+        .collect();
     for dy in 0..dh {
         let sy = (dy as f32 + 0.5) * sy_scale - 0.5;
         let y0 = sy.floor().max(0.0) as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let fy = (sy - y0 as f32).clamp(0.0, 1.0);
-        for dx in 0..dw {
-            let sx = (dx as f32 + 0.5) * sx_scale - 0.5;
-            let x0 = sx.floor().max(0.0) as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = (sx - x0 as f32).clamp(0.0, 1.0);
-
-            let p00 = (y0 * sw + x0) * 3;
-            let p10 = (y0 * sw + x1) * 3;
-            let p01 = (y1 * sw + x0) * 3;
-            let p11 = (y1 * sw + x1) * 3;
-            let d = (dy * dw + dx) * 3;
+        let inv_fy = 1.0 - fy;
+        let r0 = y0 * sw * 3;
+        let r1 = y1 * sw * 3;
+        let dst_row = dy * dw * 3;
+        for (dx, &(o0, o1, fx, inv_fx)) in x_lut.iter().enumerate() {
+            let p00 = r0 + o0;
+            let p10 = r0 + o1;
+            let p01 = r1 + o0;
+            let p11 = r1 + o1;
+            let d = dst_row + dx * 3;
             for c in 0..3 {
-                let a = src[p00 + c] as f32 * (1.0 - fx) + src[p10 + c] as f32 * fx;
-                let b = src[p01 + c] as f32 * (1.0 - fx) + src[p11 + c] as f32 * fx;
-                out[d + c] = (a * (1.0 - fy) + b * fy).round().clamp(0.0, 255.0) as u8;
+                let a = src[p00 + c] as f32 * inv_fx + src[p10 + c] as f32 * fx;
+                let b = src[p01 + c] as f32 * inv_fx + src[p11 + c] as f32 * fx;
+                out[d + c] = (a * inv_fy + b * fy).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -382,30 +398,36 @@ pub(crate) fn crop_rotated_rgb(
     ];
 
     let mut out = vec![0u8; out_w * out_h * 3];
+    let max_sx = (sw - 1) as f32;
+    let max_sy = (sh - 1) as f32;
     for dy in 0..out_h {
         let ly = dy as f32 - hy + 0.5;
+        let mut sx = cx + (-hx + 0.5) * cos - ly * sin;
+        let mut sy = cy + (-hx + 0.5) * sin + ly * cos;
+        let dst_row = dy * out_w * 3;
         for dx in 0..out_w {
-            let lx = dx as f32 - hx + 0.5;
-            let sx = cx + lx * cos - ly * sin;
-            let sy = cy + lx * sin + ly * cos;
-            let d = (dy * out_w + dx) * 3;
-            if sx < 0.0 || sy < 0.0 || sx >= (sw - 1) as f32 || sy >= (sh - 1) as f32 {
+            let d = dst_row + dx * 3;
+            if sx < 0.0 || sy < 0.0 || sx >= max_sx || sy >= max_sy {
                 out[d..d + 3].copy_from_slice(&bg);
-                continue;
+            } else {
+                let x0 = sx.floor() as usize;
+                let y0 = sy.floor() as usize;
+                let fx = sx - x0 as f32;
+                let fy = sy - y0 as f32;
+                let inv_fx = 1.0 - fx;
+                let inv_fy = 1.0 - fy;
+                let p00 = (y0 * sw + x0) * 3;
+                let p10 = p00 + 3;
+                let p01 = p00 + sw * 3;
+                let p11 = p01 + 3;
+                for c in 0..3 {
+                    let a = src[p00 + c] as f32 * inv_fx + src[p10 + c] as f32 * fx;
+                    let b_ = src[p01 + c] as f32 * inv_fx + src[p11 + c] as f32 * fx;
+                    out[d + c] = (a * inv_fy + b_ * fy).round().clamp(0.0, 255.0) as u8;
+                }
             }
-            let x0 = sx.floor() as usize;
-            let y0 = sy.floor() as usize;
-            let fx = sx - x0 as f32;
-            let fy = sy - y0 as f32;
-            let p00 = (y0 * sw + x0) * 3;
-            let p10 = (y0 * sw + x0 + 1) * 3;
-            let p01 = ((y0 + 1) * sw + x0) * 3;
-            let p11 = ((y0 + 1) * sw + x0 + 1) * 3;
-            for c in 0..3 {
-                let a = src[p00 + c] as f32 * (1.0 - fx) + src[p10 + c] as f32 * fx;
-                let b_ = src[p01 + c] as f32 * (1.0 - fx) + src[p11 + c] as f32 * fx;
-                out[d + c] = (a * (1.0 - fy) + b_ * fy).round().clamp(0.0, 255.0) as u8;
-            }
+            sx += cos;
+            sy += sin;
         }
     }
     (out, out_w, out_h)

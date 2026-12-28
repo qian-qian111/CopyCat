@@ -328,14 +328,32 @@ fn run_translate_overlay(
                 init_fg,
             );
             log::log(&format!(
-                "translate overlay ok (auto={is_auto}): det={det_boxes} dropped={dropped_low} total={total_blocks} filtered={filtered_out} sent={} omitted={} cache={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",
-                res.sent_count, res.omitted_count, res.cache_hits, res.model
+                "translate overlay ok (auto={is_auto}): det={det_boxes} dropped={dropped_low} total={total_blocks} filtered={filtered_out} sent={} omitted={} refused={} cache={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",
+                res.sent_count, res.omitted_count, res.refused_count, res.cache_hits, res.model
             ));
             if !sample.is_empty() {
                 log::log(&format!("translate sample: {}", sample.join(" | ")));
             }
             if rendered == 0 && !is_auto {
-                toast::show("译文与原文一致，未遮挡原图", true, cx, cy, 1600);
+                toast::show(
+                    if res.refused_count > 0 {
+                        "内容被 AI 审核拒译，已保留原文（可切本地 Ollama / 其他模型）"
+                    } else {
+                        "译文与原文一致，未遮挡原图"
+                    },
+                    res.refused_count == 0,
+                    cx,
+                    cy,
+                    if res.refused_count > 0 { 3200 } else { 1600 },
+                );
+            } else if res.refused_count > 0 {
+                toast::show(
+                    &format!("{} 处内容被 AI 拒译，已保留原文（可切 Ollama / 其他模型）", res.refused_count),
+                    true,
+                    cx,
+                    cy,
+                    3200,
+                );
             } else if res.omitted_count > 0 {
                 toast::show(
                     &format!("部分段落（{} 处）未译出，已保留原文", res.omitted_count),

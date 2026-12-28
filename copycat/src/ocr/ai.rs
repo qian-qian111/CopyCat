@@ -206,7 +206,69 @@ pub struct BatchTranslateResult {
     pub cache_hits: usize,
     pub sent_count: usize,
     pub omitted_count: usize,
+    pub refused_count: usize,
     pub model: String,
+}
+
+/// 检测上游接口是否返回了内容安全审核 / 拒译错误（例如智谱 `1301`、OpenAI/Azure `content_filter`、阿里云 `data_inspection_failed`、HTTP `451`）。
+fn is_content_filter_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    [
+        "content_filter",
+        "content_management_policy",
+        "data_inspection_failed",
+        "\"1301\"",
+        "code\":\"1301",
+        "code\":1301",
+        "code\": 1301",
+        "不安全或敏感",
+        "敏感内容",
+        "返回 451",
+        "safety",
+        "moderation",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+/// 保守检测 AI 是否把礼貌拒译话术当成译文返回（避免把“抱歉，我无法翻译该内容”贴到气泡上）。
+fn is_refusal_response(orig: &str, translated: &str) -> bool {
+    let tr = translated.trim();
+    if tr.is_empty() {
+        return false;
+    }
+    let tr_low = tr.to_ascii_lowercase();
+    let strong_hit = [
+        "我无法翻译",
+        "无法为您翻译",
+        "无法提供翻译",
+        "不能翻译该内容",
+        "不能协助翻译",
+        "涉及敏感内容",
+        "违反内容安全",
+        "违反安全政策",
+        "i cannot translate",
+        "i'm unable to translate",
+        "i can't translate",
+        "i cannot assist with translating",
+        "against my content policy",
+    ]
+    .iter()
+    .any(|k| tr_low.contains(k));
+    if !strong_hit {
+        return false;
+    }
+    // 若原文自己就在讨论“翻译/安全政策”，仅当回复明显以拒译开头时才判作拒译
+    let orig_low = orig.to_ascii_lowercase();
+    if orig_low.contains("translate") || orig_low.contains("翻译") {
+        return tr_low.starts_with("抱歉")
+            || tr_low.starts_with("对不起")
+            || tr_low.starts_with("sorry")
+            || tr_low.starts_with("i cannot")
+            || tr_low.starts_with("i can't")
+            || tr_low.starts_with("i'm unable");
+    }
+    true
 }
 
 fn is_retryable_status(code: u16) -> bool {
@@ -233,6 +295,7 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct Choice {
     message: Option<Message>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -496,6 +559,7 @@ pub fn translate_blocks_with_stats(
             cache_hits: 0,
             sent_count: 0,
             omitted_count: 0,
+            refused_count: 0,
             model,
         });
     }
@@ -545,6 +609,7 @@ pub fn translate_blocks_with_stats(
             cache_hits,
             sent_count: 0,
             omitted_count: 0,
+            refused_count: 0,
             model,
         });
     }
@@ -622,8 +687,28 @@ pub fn translate_blocks_with_stats(
                 }
             }
         }
-        // 仅对瞬时失败分片（408/409/425/429/5xx/超时/解析抖动）退避重试一次；400/401/403/404 直接跳过省时
+        // 遇内容审核拒译时自动二分拆分：保住同批中无辜句子，仅隔离拒译单条；其余仅对瞬时错误重试一次
         for (off, chunk, err) in failed_chunks {
+            if is_content_filter_error(&err) {
+                let (isolated, ref_n) =
+                    fetch_chunk_isolating_refusals(&url, &api_key, &model, chunk, target_name, &gloss_str, &ctx_str);
+                for (j, val) in isolated.into_iter().enumerate() {
+                    if val.is_some() {
+                        any_ok = true;
+                    }
+                    merged[off + j] = val;
+                }
+                if ref_n > 0 {
+                    crate::core::log::log(&format!(
+                        "translate chunk content-filter isolated: refused={ref_n}/{} (off={off})",
+                        chunk.len()
+                    ));
+                }
+                if first_err.is_none() && ref_n == chunk.len() {
+                    first_err = Some("内容被上游 AI 审核拦截拒译".into());
+                }
+                continue;
+            }
             if !is_retryable_error(&err) {
                 crate::core::log::log(&format!(
                     "translate chunk non-retryable error (off={off}, len={}): {err}",
@@ -699,23 +784,33 @@ pub fn translate_blocks_with_stats(
 
     let sent_count = unique_texts.len();
     let mut omitted_count = 0usize;
+    let mut refused_count = 0usize;
     for uid in 0..unique_texts.len() {
         let val = match merged[uid].take() {
             Some(tr) if !tr.trim().is_empty() => {
-                let (restored, missed) =
-                    crate::ocr::blocks::restore_tokens(&tr, &unique_protected[uid].tokens);
-                if missed > 0 {
+                if is_refusal_response(&unique_texts[uid], &tr) {
+                    refused_count += uid_slots[uid].len();
                     crate::core::log::log(&format!(
-                        "translate placeholder missed ({missed}/{}, uid={uid})",
-                        unique_protected[uid].tokens.len()
+                        "translate refusal text skipped (uid={uid}): {}",
+                        truncate(&tr, 40)
                     ));
+                    unique_texts[uid].clone()
                 } else {
-                    // 仅当占位符完整无损时写入 LRU 缓存
-                    cache_put(unique_keys[uid].clone(), restored.clone());
+                    let (restored, missed) =
+                        crate::ocr::blocks::restore_tokens(&tr, &unique_protected[uid].tokens);
+                    if missed > 0 {
+                        crate::core::log::log(&format!(
+                            "translate placeholder missed ({missed}/{}, uid={uid})",
+                            unique_protected[uid].tokens.len()
+                        ));
+                    } else {
+                        // 仅当占位符完整无损且非拒译时写入 LRU 缓存
+                        cache_put(unique_keys[uid].clone(), restored.clone());
+                    }
+                    restored
                 }
-                restored
             }
-            // 模型漏回某项时保留原文（同时计数供 UI 如实提示，不破坏整页译文）
+            // 模型漏回某项或被内容审核拦截时保留原文（同时计数供 UI 如实提示，不破坏整页译文）
             _ => {
                 omitted_count += uid_slots[uid].len();
                 unique_texts[uid].clone()
@@ -733,8 +828,53 @@ pub fn translate_blocks_with_stats(
         cache_hits,
         sent_count,
         omitted_count,
+        refused_count,
         model,
     })
+}
+
+/// 当整批触发上游内容审核（如智谱 1301 / content_filter）时递归二分隔离：
+/// 避免 1 句敏感台词拖垮同批 7 句正常内容，返回 `(每项译文或 None, 被拦截条数)`。
+fn fetch_chunk_isolating_refusals(
+    url: &str,
+    api_key: &str,
+    model: &str,
+    chunk: &[String],
+    target_name: &str,
+    glossary: &str,
+    rolling_ctx: &str,
+) -> (Vec<Option<String>>, usize) {
+    if chunk.is_empty() {
+        return (Vec::new(), 0);
+    }
+    if chunk.len() == 1 {
+        return (vec![None], 1);
+    }
+    let mid = chunk.len() / 2;
+    let mut out = vec![None; chunk.len()];
+    let mut refused = 0usize;
+    for (base, sub) in [(0usize, &chunk[..mid]), (mid, &chunk[mid..])] {
+        match request_indexed_chunk(url, api_key, model, sub, target_name, glossary, rolling_ctx) {
+            Ok(items) => {
+                for (j, v) in items.into_iter().enumerate() {
+                    out[base + j] = v;
+                }
+            }
+            Err(e) if is_content_filter_error(&e) => {
+                let (sub_out, sub_ref) = fetch_chunk_isolating_refusals(
+                    url, api_key, model, sub, target_name, glossary, rolling_ctx,
+                );
+                for (j, v) in sub_out.into_iter().enumerate() {
+                    out[base + j] = v;
+                }
+                refused += sub_ref;
+            }
+            Err(_) => {
+                refused += sub.len();
+            }
+        }
+    }
+    (out, refused)
 }
 
 fn looks_like_echoed_prose(orig: &str, translated: &str) -> bool {
@@ -813,9 +953,15 @@ fn request_indexed_chunk(
         other => format!("翻译请求失败: {other}"),
     })?;
     let parsed: ChatResponse = resp.into_json().map_err(|e| format!("读取响应失败: {e}"))?;
-    let raw_out = parsed
-        .choices
-        .and_then(|c| c.into_iter().next())
+    let first_choice = parsed.choices.and_then(|c| c.into_iter().next());
+    if first_choice
+        .as_ref()
+        .and_then(|c| c.finish_reason.as_deref())
+        .is_some_and(|r| r.eq_ignore_ascii_case("content_filter"))
+    {
+        return Err("翻译接口触发 content_filter 拒译".into());
+    }
+    let raw_out = first_choice
         .and_then(|c| c.message)
         .and_then(|m| m.content)
         .unwrap_or_default();
@@ -1669,5 +1815,14 @@ mod tests {
         assert!(!looks_like_echoed_prose("Ashish Vaswani Google Brain", "Ashish Vaswani Google Brain"));
         assert!(!looks_like_echoed_prose("Google Research", "Google Research"));
         assert!(!looks_like_echoed_prose("Abstract", "摘要"));
+
+        assert!(is_content_filter_error("翻译接口返回 400: {\"error\":{\"code\":\"1301\",\"message\":\"不安全或敏感内容\"}}"));
+        assert!(is_content_filter_error("翻译接口触发 content_filter 拒译"));
+        assert!(!is_content_filter_error("翻译接口返回 404: model not found"));
+
+        assert!(is_refusal_response("Some manga line", "抱歉，我无法翻译该内容。"));
+        assert!(is_refusal_response("Some line", "I cannot translate this text."));
+        assert!(!is_refusal_response("Sorry, I can't do that!", "抱歉，我做不到！"));
+        assert!(!is_refusal_response("Please translate this sentence.", "请翻译这句话。"));
     }
 }

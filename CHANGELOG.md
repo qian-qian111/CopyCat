@@ -24,10 +24,14 @@
     - 控制胶囊升级为 5 键（`看原文 | 穿透 | 钉住 | 字号 | ×`），点第 4 键实时循环切换并**零 API 重绘**。
 - **未添加离线翻译模型**；未启用重型气泡轮廓检测（#1）。
 - **验证（全部通过 · 0 警告）**：`copycat` **`69/69`** + `launcher`/`installer` **`4+4`** + `node --check main.js` + **`20/20` OCR 回归（`2.79s drop=0`）** + **`24/24` E2E**（含胶囊字号实时切换）+ 5 场景实机验收（韩漫零幻觉 6/6、`-9°` 旋转模糊图零叠字 5/5、日漫 6/6、双栏论文字号四档切换、11px 术语表锁定 `深度Transformer`/`CopyCat`）。
+  - **无损算法优化 & AI 拒译隔离**（`ocr/native/img.rs` / `ui/translate_overlay.rs` / `ocr/ai.rs` / `pipeline.rs`）：
+    - `bgra_to_rgb` 预分配切片写入、`resize_rgb_box`/`resize_rgb_bilinear` 预计算 `x` 查找表、`crop_rotated_rgb` 行增量仿射步进（数学等价、零精度损失）；
+    - `measure_fit_font` 由线性递减改为**精确二分查找**（最多 `~5` 次测量，消除经验公式低估）并在整批渲染内**共享单个测量 `HDC`**（降低 GDI 句柄开销）；
+    - 新增 `is_content_filter_error()`（识别智谱 `1301`、`content_filter`、`data_inspection_failed`、HTTP `451`、`finish_reason: "content_filter"`）+ 递归二分隔离（1 句敏感不再拖垮同批 7 句），以及 `is_refusal_response()` 防把「抱歉，我无法翻译」贴到气泡上并诚实提示 `refused_count`。
 - **校验值**：
-  - `CopyCat-Portable.exe`：`b9b44f5855bdaaf44fce93ced4dcfa481f60a9eca9047c6643ccbc8aaccb5d7c`（`37.17 MiB`）
-  - `CopyCat-Setup.exe`：`4dc559e970371d5dbce328f55e0fcf7a716d4b39eafe65961e83d463d0accedd`（`37.21 MiB`）
-  - Payload `CCPAYL2`：`3e394aedf01bf5ce3f5c8bb458879bb1cd6a18a740f40983637b6744c6ddc236`
+  - `CopyCat-Portable.exe`：`1c3030c5c89e1c45632d95c6de28b899fa37ea22a9b0f9848954e69c13486326`（`37.17 MiB`）
+  - `CopyCat-Setup.exe`：`21a2e47f31051b9ef8c29f728ac26612d436e2874b1fb7cf768fb59`（`37.22 MiB`）
+  - Payload `CCPAYL2`：`e2d67fbba2f6c32bfbfe1ba1960063cbe7734d92b0120129409d27bd9eec11e4`
 
 ---
 
