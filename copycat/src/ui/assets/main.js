@@ -398,6 +398,8 @@
   /* ============================ 设置页 ============================ */
   let PROVIDERS = [];
   let DEFAULTS = null;
+  let DEFAULT_OCR_PROMPT = '';
+  let DEFAULT_TRANSLATE_PROMPT = '';
   let fetching = false;
   let engine = 'paddle';
 
@@ -469,6 +471,10 @@
     $('overlay_font_size').value = c.overlay_font_size || 'auto';
     $('context_inject').checked = c.context_inject !== false;
     $('glossary_text').value = payload.glossary || '';
+    DEFAULT_OCR_PROMPT = payload.default_ocr_prompt || '';
+    DEFAULT_TRANSLATE_PROMPT = payload.default_translate_prompt || '';
+    $('ocr_prompt').value = payload.ocr_prompt || DEFAULT_OCR_PROMPT;
+    $('translate_prompt').value = payload.translate_prompt || DEFAULT_TRANSLATE_PROMPT;
     paintThemeSeg(c.theme || 'system');
     applyTheme(c.theme || 'system');
     $('ai_base_url').value = c.ai_base_url || '';
@@ -564,6 +570,15 @@
     send({cmd:'test_ai', base_url: url, api_key: $('ai_api_key').value.trim(), model: model});
   });
 
+  $('resetOcrPromptBtn').addEventListener('click', () => {
+    $('ocr_prompt').value = DEFAULT_OCR_PROMPT;
+    setStatus('已重置 AI 识图提示词为默认版本（点「保存并应用」生效）。', null);
+  });
+  $('resetTransPromptBtn').addEventListener('click', () => {
+    $('translate_prompt').value = DEFAULT_TRANSLATE_PROMPT;
+    setStatus('已重置图内翻译提示词为默认版本（点「保存并应用」生效）。', null);
+  });
+
   function collect(){
     return {
       hotkey_pick: $('hotkey_pick').value.trim(),
@@ -580,6 +595,8 @@
       overlay_font_size: $('overlay_font_size').value,
       context_inject: $('context_inject').checked,
       glossary_text: $('glossary_text').value,
+      ocr_prompt: $('ocr_prompt').value,
+      translate_prompt: $('translate_prompt').value,
       upscale: numOr($('upscale').value, 0),
       ai_base_url: $('ai_base_url').value.trim(),
       ai_api_key: $('ai_api_key').value.trim(),
@@ -631,6 +648,8 @@
     $('ocr_rec_lang').value = DEFAULTS.ocr_rec_lang || 'auto';
     $('overlay_font_size').value = DEFAULTS.overlay_font_size || 'auto';
     $('context_inject').checked = DEFAULTS.context_inject !== false;
+    $('ocr_prompt').value = DEFAULT_OCR_PROMPT;
+    $('translate_prompt').value = DEFAULT_TRANSLATE_PROMPT;
     $('ai_base_url').value = DEFAULTS.ai_base_url;
     $('ai_api_key').value = DEFAULTS.ai_api_key || '';
     $('ai_model').value = DEFAULTS.ai_model;

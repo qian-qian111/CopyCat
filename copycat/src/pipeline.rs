@@ -581,7 +581,15 @@ fn run_paddle(frame: &capture::Frame, c: &Config, cx: i32, cy: i32) {
                 log::log(&format!(
                     "hybrid fallback -> vision AI (low_quality={low_quality}, math_fallback={math_fallback})"
                 ));
-                run_ai(frame, c, cx, cy);
+                let local_backup = if !raw.lines.is_empty() {
+                    let post_lines = postfix::run(raw.lines.clone(), &c.post_mode);
+                    let ocr_lines: Vec<OcrLine> = post_lines.iter().map(OcrLine::from).collect();
+                    let t = clean::process(&ocr_lines, c);
+                    (!t.trim().is_empty()).then_some(t)
+                } else {
+                    None
+                };
+                run_ai_or_fallback(frame, c, cx, cy, local_backup);
                 return;
             }
             if raw.lines.is_empty() {
@@ -615,6 +623,17 @@ fn run_paddle(frame: &capture::Frame, c: &Config, cx: i32, cy: i32) {
 
 /// 用视觉 AI 识别（已在 spawn_ocr 工作线程内运行，同步执行以保持 OCR_BUSY 互斥）。
 fn run_ai(frame: &capture::Frame, c: &Config, cx: i32, cy: i32) {
+    run_ai_or_fallback(frame, c, cx, cy, None);
+}
+
+/// 用视觉 AI 识别；若 AI 拒识或失败且手里已有本地 OCR 结果，则自动回退本地结果，绝不把拒识话术写入剪贴板。
+fn run_ai_or_fallback(
+    frame: &capture::Frame,
+    c: &Config,
+    cx: i32,
+    cy: i32,
+    local_backup: Option<String>,
+) {
     toast::show("AI 识别中…", true, cx, cy, 4000);
     let t0 = std::time::Instant::now();
     match ai::recognize(frame, c) {
@@ -631,6 +650,18 @@ fn run_ai(frame: &capture::Frame, c: &Config, cx: i32, cy: i32) {
         }
         Err(e) => {
             log::log(&format!("ai failed: {e}"));
+            if let Some(backup) = local_backup {
+                log::log("ai failed/refused -> fell back to local paddle result");
+                finish_copy(&backup, c, cx, cy, "paddle");
+                toast::show(
+                    "AI 未返回/拒识，已保留本地识别结果",
+                    true,
+                    cx,
+                    cy,
+                    2600,
+                );
+                return;
+            }
             toast::show(&format!("✕ AI: {}", truncate(&e, 40)), false, cx, cy, 3000);
         }
     }

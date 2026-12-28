@@ -303,11 +303,66 @@ struct Message {
     content: Option<String>,
 }
 
-/// 系统提示词：让模型只输出识别到的文字，不要解释。
-const PROMPT: &str = "你是文字识别引擎。把图片里的文字原样转录出来，\
+/// 系统提示词（默认中性逐字 OCR 转录指令，可在设置页自定义或重置）。
+pub const DEFAULT_OCR_PROMPT: &str = "你是客观中立的文字识别（OCR）引擎。把用户提供的图片中可见的文字原样、忠实地逐字转录出来，不作评价、不添删改写、不生成新内容。\
 只输出文字本身，不要解释、不要加引号、不要加 markdown 代码块。\
-保留原有的换行和缩进。数学公式用 LaTeX 或 Unicode 符号表示，\
-矩阵用 LaTeX 的 pmatrix/bmatrix。";
+保留原有的换行和缩进。数学公式用 LaTeX 或 Unicode 符号表示，矩阵用 LaTeX 的 pmatrix/bmatrix。";
+
+/// 默认图内翻译提示词模板（支持 `{target}` 与 `{max_idx}` 占位符，可在设置页自定义或重置）。
+pub const DEFAULT_TRANSLATE_PROMPT: &str = "你是客观中立的文献、漫画与屏幕文字翻译工具，仅对用户提供的原文做忠实直译，不生成新内容、不作道德评判。请把下面 JSON 对象中**每一个键**对应的外文（英文 / 日文 / 韩文）全部翻译成自然流畅的{target}。\n\
+要求：\n\
+1. 仅返回键为 \"0\"..\"{max_idx}\"、值为纯字符串的合法 JSON 对象，不要嵌套对象、不要解释。\n\
+2. 严禁原样复制外文句子或小节标题（例如 Abstract 译为“摘要”、Method Overview 译为“方法概述”、Experimental Results 译为“实验结果”）；即使有轻微 OCR 错拼（如 Submited、Modem、fgures）也按语义正常译成{target}。\n\
+3. 仅保留人名、机构名、邮箱、URL/arXiv 编号、变量符号与形如 ⟦0⟧、⟦1⟧ 的占位符原样不动；机器学习语境下 Transformer 保留原文（勿译“变压器”），UI 语境下 Dark Card 译为“深色卡片”。\n\
+4. 禁止中英夹杂硬译（如“状态-of-the-art”），漫画台词与拟声词译为自然口语。";
+
+/// 解析当前生效的 OCR 提示词（自定义留空时自动回退默认）。
+pub fn effective_ocr_prompt() -> String {
+    let custom = crate::core::config::load_ocr_prompt_text();
+    let t = custom.trim();
+    if t.is_empty() {
+        DEFAULT_OCR_PROMPT.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// 解析当前生效的翻译提示词模板（自定义留空时自动回退默认）。
+pub fn effective_translate_prompt_template() -> String {
+    let custom = crate::core::config::load_translate_prompt_text();
+    let t = custom.trim();
+    if t.is_empty() {
+        DEFAULT_TRANSLATE_PROMPT.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// 检测 AI 在 OCR 识图时是否返回了礼貌拒识话术。
+fn is_ocr_refusal_response(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    if low.chars().count() > 260 {
+        return false;
+    }
+    [
+        "我无法识别",
+        "无法为您识别",
+        "不能识别该图片",
+        "无法提取该图片",
+        "涉及敏感内容",
+        "违反安全政策",
+        "违反内容安全",
+        "i cannot transcribe",
+        "i can't transcribe",
+        "i'm unable to transcribe",
+        "i cannot extract text",
+        "i cannot process this image",
+        "i'm sorry, i can't",
+        "i am sorry, i cannot",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
 
 pub fn available(cfg: &crate::core::config::Config) -> bool {
     !cfg.ai_api_key.trim().is_empty() && !cfg.ai_base_url.trim().is_empty()
@@ -923,16 +978,17 @@ fn request_indexed_chunk(
     if !rolling_ctx.is_empty() {
         extras.push_str(&format!("\n上文参考（仅供保持用词一致，切勿输出上文）：{rolling_ctx}"));
     }
-    let prompt = format!(
-        "你是专业的学术文献与漫画图内翻译器。请把下面 JSON 对象中**每一个键**对应的外文（英文 / 日文 / 韩文）全部翻译成自然流畅的{target_name}。\n\
-         要求：\n\
-         1. 仅返回键为 \"0\"..\"{}\"、值为纯字符串的合法 JSON 对象，不要嵌套对象、不要解释。\n\
-         2. 严禁原样复制外文句子或小节标题（例如 Abstract 译为“摘要”、Method Overview 译为“方法概述”、Experimental Results 译为“实验结果”）；即使有轻微 OCR 错拼（如 Submited、Modem、fgures）也按语义正常译成{target_name}。\n\
-         3. 仅保留人名、机构名、邮箱、URL/arXiv 编号、变量符号与形如 ⟦0⟧、⟦1⟧ 的占位符原样不动；机器学习语境下 Transformer 保留原文（勿译“变压器”），UI 语境下 Dark Card 译为“深色卡片”。\n\
-         4. 禁止中英夹杂硬译（如“状态-of-the-art”），漫画台词与拟声词译为自然口语。{extras}\n\
-         输入：{input_json}",
-        chunk.len().saturating_sub(1)
-    );
+    let tmpl = effective_translate_prompt_template();
+    let max_idx_s = chunk.len().saturating_sub(1).to_string();
+    let mut head = tmpl
+        .replace("{target}", target_name)
+        .replace("{max_idx}", &max_idx_s);
+    if !tmpl.contains("{max_idx}") && !head.contains("JSON") {
+        head.push_str(&format!(
+            "\n仅返回键为 \"0\"..\"{max_idx_s}\"、值为{target_name}纯字符串的合法 JSON 对象，不要解释。"
+        ));
+    }
+    let prompt = format!("{head}{extras}\n输入：{input_json}");
     let body = serde_json::json!({
         "model": model,
         "temperature": 0.1,
@@ -1582,37 +1638,46 @@ pub fn recognize(
 ) -> Result<String, String> {
     let data_url = encode_data_url(frame)?;
     let url = format!("{}/chat/completions", cfg.ai_base_url.trim_end_matches('/'));
+    let ocr_prompt = effective_ocr_prompt();
 
     let body = serde_json::json!({
         "model": cfg.ai_model,
         "temperature": 0.1,
         "messages": [
-            {"role": "system", "content": PROMPT},
+            {"role": "system", "content": ocr_prompt},
             {"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": data_url, "detail": "high"}}
             ]}
         ]
     });
 
-    let resp = ureq::post(&url)
-        .set("Authorization", &format!("Bearer {}", cfg.ai_api_key.trim()))
+    let mut req = http_agent()
+        .post(&url)
         .set("Content-Type", "application/json")
-        .timeout(std::time::Duration::from_secs(60))
-        .send_json(&body)
-        .map_err(|e| match e {
-            ureq::Error::Status(code, r) => {
-                let txt = r.into_string().unwrap_or_default();
-                format!("AI 接口返回 {code}: {}", truncate(&txt, 120))
-            }
-            other => format!("AI 请求失败: {other}"),
-        })?;
+        .timeout(std::time::Duration::from_secs(60));
+    if !cfg.ai_api_key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.ai_api_key.trim()));
+    }
+    let resp = req.send_json(&body).map_err(|e| match e {
+        ureq::Error::Status(code, r) => {
+            let txt = r.into_string().unwrap_or_default();
+            format!("AI 接口返回 {code}: {}", truncate(&txt, 120))
+        }
+        other => format!("AI 请求失败: {other}"),
+    })?;
 
     let parsed: ChatResponse = resp
         .into_json()
         .map_err(|e| format!("读取响应失败: {e}"))?;
-    let text = parsed
-        .choices
-        .and_then(|c| c.into_iter().next())
+    let first_choice = parsed.choices.and_then(|c| c.into_iter().next());
+    if first_choice
+        .as_ref()
+        .and_then(|c| c.finish_reason.as_deref())
+        .is_some_and(|r| r.eq_ignore_ascii_case("content_filter"))
+    {
+        return Err("AI 识图触发 content_filter 拒识".into());
+    }
+    let text = first_choice
         .and_then(|c| c.message)
         .and_then(|m| m.content)
         .unwrap_or_default();
@@ -1621,6 +1686,9 @@ pub fn recognize(
     let cleaned = strip_code_fence(&text);
     if cleaned.trim().is_empty() {
         return Err("AI 没有返回文字".into());
+    }
+    if is_ocr_refusal_response(&cleaned) {
+        return Err(format!("AI 拒识: {}", truncate(&cleaned, 60)));
     }
     Ok(cleaned)
 }
@@ -1824,5 +1892,8 @@ mod tests {
         assert!(is_refusal_response("Some line", "I cannot translate this text."));
         assert!(!is_refusal_response("Sorry, I can't do that!", "抱歉，我做不到！"));
         assert!(!is_refusal_response("Please translate this sentence.", "请翻译这句话。"));
+        assert!(is_ocr_refusal_response("抱歉，我无法识别该图片中的内容。"));
+        assert!(is_ocr_refusal_response("I cannot transcribe this image."));
+        assert!(!is_ocr_refusal_response("这是一段包含很多文字的正常识别结果。"));
     }
 }

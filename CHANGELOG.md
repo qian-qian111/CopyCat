@@ -4,7 +4,26 @@
 
 ---
 
-## [v1.3.1] - 2026-12-28（本地已验证 · 未推送）
+## [v1.3.2] - 2026-12-28（本地已验证 · 未推送）
+- **新增 / 修复**：
+  - **可编辑双提示词 + 一键重置**（`core/config.rs` / `ocr/ai.rs` / `ui/settings.rs` / `ui/assets/main.{html,js}`）：
+    - 数据目录新增 `ocr_prompt.txt` 与 `translate_prompt.txt`（支持多行编辑，留空或等同默认时自动使用内置版本）；
+    - 设置页新增「AI 识图提示词」与「图内翻译提示词」（支持 `{target}`、`{max_idx}` 占位符）编辑框，各配**「重置原始提示词」**按键；内置默认文案改为客观中立的逐字转录/忠实直译指令，帮助减少良性文献/漫画误拒（**不承诺也无法绕过**上游平台级内容审核）。
+  - **AI 识图拒识防护与本地回退**（`ocr/ai.rs` / `pipeline.rs`）：
+    - `recognize()` 复用共享 `http_agent()` TLS 连接池，检测 `finish_reason: "content_filter"` 及 `is_ocr_refusal_response()` 礼貌拒识话术，绝不把「抱歉，我无法识别」写入剪贴板；
+    - `hybrid` 混合模式下若 AI 识图失败或拒识且本地 `PP-OCRv5` 已有结果，自动无缝回退至本地识别文本并如实提示。
+- **验证（全部通过 · 0 警告）**：`copycat` **`69/69`** + `node --check main.js` + **`24/24` E2E** + 易误拒样本实测（轻度恋爱漫画英/日/韩 + 医学/性健康科普术语）：
+  - **本地 OCR（`PP-OCRv5`）**：医学 `7/7` 行 `q=0.99`（`528ms`），恋爱英/日全准确（`226ms`），零拒识；
+  - **AI 识图（`glm-4v-flash`）**：医学 `100%` 原样转录（`1.49s`），恋爱英/日全准确（韩文气泡仍见 `glm-4v-flash` 固有幻觉）；
+  - **AI 图内翻译（`glm-4v-flash`）**：医学 `2/2` 全译（`refused=0, 1.71s`），恋爱英/日全译（`refused=0, 2.11s`）。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`a39b66c001db949d9a4e1285c580f873fbea97145ac2eead8b431c0d7a5aba26`（`37.19 MiB`）
+  - `CopyCat-Setup.exe`：`b9071ef84d01fafb707064b631553872692f81f722f1762d43018f7af02f1661`（`37.23 MiB`）
+  - Payload `CCPAYL2`：`232c7974a865f90c0b82b1c6a6e6424b495e5a8ed448626b2b62f0cefcd77a65`
+
+---
+
+## [v1.3.1] - 2026-12-28（本地历史 · 未推送）
 - **核心升级**：
   - **韩文 + 日文全本地 OCR**（`ocr/native/mod.rs` / `core/config.rs` / `package.py`）：
     - 随包集成 `korean_PP-OCRv5_mobile_rec.onnx`（`12.78 MiB`）+ `ppocrv5_korean_dict.txt`（完整覆盖 **11,172** 个现代韩文音节），与内置中/英/日模型共享同一 `det` 会话并按需懒加载（日常零额外启动耗时）；

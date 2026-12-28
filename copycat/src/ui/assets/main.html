@@ -366,6 +366,20 @@
               <label>自定义术语表 <span class="hint">（glossary.txt，每行「原文=译文」或单独写保留词，如 Transformer=Transformer）</span></label>
               <textarea id="glossary_text" rows="3" placeholder="# 示例（# 开头为注释）&#10;Transformer=Transformer&#10;CopyCat=CopyCat" style="width:100%;font-family:Consolas,monospace;font-size:12px;resize:vertical"></textarea>
             </div>
+            <div class="field" style="grid-column: 1 / -1">
+              <div class="row-inline" style="justify-content:space-between;margin-bottom:4px">
+                <label style="margin:0">AI 识图提示词 <span class="hint">（ocr_prompt.txt · 留空使用默认；提示词可减少误拒，但无法绕过平台级内容审核）</span></label>
+                <button class="btn small" id="resetOcrPromptBtn" type="button">重置原始提示词</button>
+              </div>
+              <textarea id="ocr_prompt" rows="3" style="width:100%;font-family:Consolas,monospace;font-size:12px;resize:vertical"></textarea>
+            </div>
+            <div class="field" style="grid-column: 1 / -1">
+              <div class="row-inline" style="justify-content:space-between;margin-bottom:4px">
+                <label style="margin:0">图内翻译提示词 <span class="hint">（translate_prompt.txt · 支持 {target} 与 {max_idx} 占位符）</span></label>
+                <button class="btn small" id="resetTransPromptBtn" type="button">重置原始提示词</button>
+              </div>
+              <textarea id="translate_prompt" rows="4" style="width:100%;font-family:Consolas,monospace;font-size:12px;resize:vertical"></textarea>
+            </div>
             <div class="row" style="border-top:none;padding:4px 0 0 0">
               <div>
                 <div class="row-title">自动翻译（滚停防抖）</div>

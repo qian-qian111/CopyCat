@@ -214,6 +214,14 @@ pub fn glossary_path() -> PathBuf {
     data_dir().join("glossary.txt")
 }
 
+pub fn ocr_prompt_path() -> PathBuf {
+    data_dir().join("ocr_prompt.txt")
+}
+
+pub fn translate_prompt_path() -> PathBuf {
+    data_dir().join("translate_prompt.txt")
+}
+
 /// 读取用户术语表原文（UTF-8，留空或不存在则返回空串）。
 pub fn load_glossary_text() -> String {
     std::fs::read_to_string(glossary_path()).unwrap_or_default()
@@ -222,6 +230,38 @@ pub fn load_glossary_text() -> String {
 /// 保存用户术语表原文。
 pub fn save_glossary_text(text: &str) {
     let p = glossary_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, text);
+}
+
+pub fn load_ocr_prompt_text() -> String {
+    std::fs::read_to_string(ocr_prompt_path()).unwrap_or_default()
+}
+
+pub fn save_ocr_prompt_text(text: &str) {
+    let p = ocr_prompt_path();
+    if text.trim().is_empty() {
+        let _ = std::fs::remove_file(p);
+        return;
+    }
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, text);
+}
+
+pub fn load_translate_prompt_text() -> String {
+    std::fs::read_to_string(translate_prompt_path()).unwrap_or_default()
+}
+
+pub fn save_translate_prompt_text(text: &str) {
+    let p = translate_prompt_path();
+    if text.trim().is_empty() {
+        let _ = std::fs::remove_file(p);
+        return;
+    }
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

@@ -59,6 +59,10 @@ pub fn config_payload() -> String {
         "defaults": cfg_json(&d),
         "providers": providers,
         "glossary": config::load_glossary_text(),
+        "ocr_prompt": config::load_ocr_prompt_text(),
+        "translate_prompt": config::load_translate_prompt_text(),
+        "default_ocr_prompt": ai::DEFAULT_OCR_PROMPT,
+        "default_translate_prompt": ai::DEFAULT_TRANSLATE_PROMPT,
         "korean_ocr_ready": crate::ocr::native::korean_available(),
     })
     .to_string()
@@ -103,6 +107,22 @@ pub fn save_from_cfg(g: &Value) -> Config {
         }
         if let Some(gl) = g.get("glossary_text").and_then(|x| x.as_str()) {
             config::save_glossary_text(gl);
+        }
+        if let Some(op) = g.get("ocr_prompt").and_then(|x| x.as_str()) {
+            let trimmed = op.trim();
+            if trimmed.is_empty() || trimmed == ai::DEFAULT_OCR_PROMPT {
+                config::save_ocr_prompt_text("");
+            } else {
+                config::save_ocr_prompt_text(op);
+            }
+        }
+        if let Some(tp) = g.get("translate_prompt").and_then(|x| x.as_str()) {
+            let trimmed = tp.trim();
+            if trimmed.is_empty() || trimmed == ai::DEFAULT_TRANSLATE_PROMPT {
+                config::save_translate_prompt_text("");
+            } else {
+                config::save_translate_prompt_text(tp);
+            }
         }
         c.engine = match g.get("engine").and_then(|x| x.as_str()) {
             Some("win") => "win".to_string(),
