@@ -487,6 +487,7 @@ fn fix_arrays_lines(lines: Vec<PLine>) -> Vec<PLine> {
                     right: max_r,
                     bottom,
                     conf: avg_conf,
+                    rot: None,
                 });
             }
         }
@@ -683,6 +684,7 @@ mod tests {
             right: 100.0,
             bottom: 20.0,
             conf: 0.99,
+            rot: None,
         }
     }
 

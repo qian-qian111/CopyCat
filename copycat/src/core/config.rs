@@ -66,8 +66,10 @@ pub struct Config {
     pub hotkey_toggle: String,
     /// 图内原位翻译热键（默认 Alt+T，不覆盖剪贴板）
     pub hotkey_translate: String,
-    /// OCR 语言
+    /// OCR 语言（Windows OCR 用）
     pub ocr_language: String,
+    /// 本地 PP-OCRv5 识别语言包: "auto"(默认，遇低召回自动试韩文) / "zh_jp"(中英日) / "kr"(韩文)
+    pub ocr_rec_lang: String,
     /// 放大倍数，0 表示自动
     pub upscale: f32,
     /// 把被折行的同一条弹幕/字幕拼回一句
@@ -106,6 +108,10 @@ pub struct Config {
     pub auto_translate: bool,
     /// 自动翻译滚停防抖等待毫秒数（400~3000，默认 900）
     pub auto_translate_delay_ms: u64,
+    /// 图内翻译覆盖层字号偏好: "auto" / "auto-2" / "auto+2" / "11" / "14" / "16" / "19" / "22"
+    pub overlay_font_size: String,
+    /// 图内翻译是否注入术语表（glossary.txt）与短滚动上下文（<=160字，低 token 开销）
+    pub context_inject: bool,
     /// API key，为空则不启用 AI 回退
     pub ai_api_key: String,
     /// OCR 质量低于这个分数时调用 AI
@@ -128,6 +134,7 @@ impl Default for Config {
             ai_on_suspicious: true,
             history_limit: 10,
             ocr_language: "zh-Hans-CN".to_string(),
+            ocr_rec_lang: "auto".to_string(),
             upscale: 0.0,
             merge_lines: true,
             strip_prefix: true,
@@ -146,6 +153,8 @@ impl Default for Config {
             translate_model: String::new(),
             auto_translate: false,
             auto_translate_delay_ms: 900,
+            overlay_font_size: "auto".to_string(),
+            context_inject: true,
             ai_api_key: String::new(),
             ai_fallback_score: 0.85,
         }
@@ -199,6 +208,52 @@ pub fn data_dir() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     data_dir().join("config.txt")
+}
+
+pub fn glossary_path() -> PathBuf {
+    data_dir().join("glossary.txt")
+}
+
+/// 读取用户术语表原文（UTF-8，留空或不存在则返回空串）。
+pub fn load_glossary_text() -> String {
+    std::fs::read_to_string(glossary_path()).unwrap_or_default()
+}
+
+/// 保存用户术语表原文。
+pub fn save_glossary_text(text: &str) {
+    let p = glossary_path();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, text);
+}
+
+/// 解析有效术语表条目（跳过空行与 `#`/`;` 注释；最多 40 条，防 Token 膨胀）。
+/// 每行支持 `原文=译文`（也可写 `->`）或仅写 `专有名词` 表示原样保留。
+pub fn parse_glossary_entries(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        let pair = if let Some((k, v)) = t.split_once('=') {
+            (k.trim(), v.trim())
+        } else if let Some((k, v)) = t.split_once("->") {
+            (k.trim(), v.trim())
+        } else {
+            (t, t)
+        };
+        if pair.0.is_empty() {
+            continue;
+        }
+        let dst = if pair.1.is_empty() { pair.0 } else { pair.1 };
+        out.push((pair.0.to_string(), dst.to_string()));
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
 }
 
 /// 旧版配置里 API Key 是明文 `ai_api_key = ...`：升级后首次启动自动改写成 DPAPI 密文。
@@ -284,6 +339,12 @@ impl Config {
                         c.ocr_language = v.to_string();
                     }
                 }
+                "ocr_rec_lang" => {
+                    let m = v.to_ascii_lowercase();
+                    if matches!(m.as_str(), "auto" | "zh_jp" | "kr") {
+                        c.ocr_rec_lang = m;
+                    }
+                }
                 "upscale" => {
                     if let Ok(n) = v.parse::<f32>() {
                         c.upscale = n.clamp(0.0, 6.0);
@@ -330,6 +391,16 @@ impl Config {
                         c.auto_translate_delay_ms = n.clamp(400, 3000);
                     }
                 }
+                "overlay_font_size" => {
+                    let m = v.to_ascii_lowercase();
+                    if matches!(
+                        m.as_str(),
+                        "auto" | "auto-2" | "auto+2" | "11" | "14" | "16" | "19" | "22"
+                    ) {
+                        c.overlay_font_size = m;
+                    }
+                }
+                "context_inject" => c.context_inject = truthy(v),
                 "ai_api_key" => c.ai_api_key = v.to_string(),
                 "ai_api_key_enc" => match crate::core::secret::unprotect(v) {
                     Ok(k) => c.ai_api_key = k,
@@ -390,6 +461,7 @@ impl Config {
         txt.push_str(&format!("# 优先用 UI Automation 直接读界面/网页文字（拿不到再走 OCR）\nuia_first = {}\n", b(self.uia_first)));
         txt.push_str(&format!("# 后处理场景: general=通用(保守,默认) / oj_code=OJ代码 / math_matrix=教材C矩阵 / all=完整清洗(旧行为)\npost_mode = {}\n\n", self.post_mode));
         txt.push_str(&format!("# OCR 语言。简体中文 = zh-Hans-CN\nocr_language = {}\n", self.ocr_language));
+        txt.push_str(&format!("# 本地 PP-OCRv5 识别语言包: auto=自动(中英日+韩文回退) / zh_jp=中英日 / kr=韩文\nocr_rec_lang = {}\n", self.ocr_rec_lang));
         txt.push_str(&format!("# 识别前放大倍数。0 = 自动（推荐）\nupscale = {}\n", self.upscale));
         txt.push_str(&format!("# 同一条弹幕被折成几行时，自动拼回完整一句\nmerge_lines = {}\n", b(self.merge_lines)));
         txt.push_str(&format!("# 去掉 \"昵称：\" 前缀\nstrip_prefix = {}\n", b(self.strip_prefix)));
@@ -416,6 +488,8 @@ impl Config {
         txt.push_str("# 可选：图内自动翻译（滚停防抖，先用 Alt+T 框定一次文献区后生效；默认关闭）\n");
         txt.push_str(&format!("auto_translate = {}\n", b(self.auto_translate)));
         txt.push_str(&format!("auto_translate_delay_ms = {}\n", self.auto_translate_delay_ms));
+        txt.push_str(&format!("# 图内翻译覆盖字号: auto / auto-2 / auto+2 / 11 / 14 / 16 / 19 / 22\noverlay_font_size = {}\n", self.overlay_font_size));
+        txt.push_str(&format!("# 图内翻译注入术语表 (glossary.txt) 与短滚动上下文 (<=160字)\ncontext_inject = {}\n", b(self.context_inject)));
         // API Key 不写明文：用 Windows DPAPI 加密后存 base64（只有当前 Windows 用户能解开）
         if self.ai_api_key.trim().is_empty() {
             txt.push_str("# API Key（留空 = 不启用 AI；填写后会自动用 DPAPI 加密保存）\nai_api_key_enc = \n");

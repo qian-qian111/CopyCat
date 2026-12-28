@@ -44,6 +44,11 @@ def build_payload():
         (os.path.join(MODELS_DIR, "ch_PP-OCRv5_rec_mobile.onnx"), "./models/ch_PP-OCRv5_rec_mobile.onnx"),
         (os.path.join(MODELS_DIR, "ppocrv5_keys.txt"), "./models/ppocrv5_keys.txt"),
     ]
+    # 可选随包带上韩文 PP-OCRv5 识别模型（约 12.8 MiB，共享同一 det 模型）
+    for kr_fn in ("korean_PP-OCRv5_mobile_rec.onnx", "ppocrv5_korean_dict.txt"):
+        kp = os.path.join(MODELS_DIR, kr_fn)
+        if os.path.isfile(kp):
+            files.append((kp, f"./models/{kr_fn}"))
     # 随包带上 VC++ 运行库，确保未安装 VC++ Redistributable 的纯净 Windows 也能加载 onnxruntime.dll
     sys32 = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "System32")
     for dll in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):

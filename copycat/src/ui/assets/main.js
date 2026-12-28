@@ -464,6 +464,11 @@
     $('save_capture').checked = !!c.save_capture;
     $('preview_before_copy').checked = !!c.preview_before_copy;
     $('post_mode').value = c.post_mode || 'general';
+    $('ocr_rec_lang').value = c.ocr_rec_lang || 'auto';
+    if ($('krOcrHint')) $('krOcrHint').textContent = payload.korean_ocr_ready ? '（中英日+韩文模型已就绪）' : '（中英日就绪，缺韩文模型）';
+    $('overlay_font_size').value = c.overlay_font_size || 'auto';
+    $('context_inject').checked = c.context_inject !== false;
+    $('glossary_text').value = payload.glossary || '';
     paintThemeSeg(c.theme || 'system');
     applyTheme(c.theme || 'system');
     $('ai_base_url').value = c.ai_base_url || '';
@@ -571,6 +576,10 @@
       save_capture: $('save_capture').checked,
       preview_before_copy: $('preview_before_copy').checked,
       post_mode: $('post_mode').value,
+      ocr_rec_lang: $('ocr_rec_lang').value,
+      overlay_font_size: $('overlay_font_size').value,
+      context_inject: $('context_inject').checked,
+      glossary_text: $('glossary_text').value,
       upscale: numOr($('upscale').value, 0),
       ai_base_url: $('ai_base_url').value.trim(),
       ai_api_key: $('ai_api_key').value.trim(),
@@ -619,6 +628,9 @@
     $('save_capture').checked = !!DEFAULTS.save_capture;
     $('preview_before_copy').checked = !!DEFAULTS.preview_before_copy;
     $('post_mode').value = DEFAULTS.post_mode || 'general';
+    $('ocr_rec_lang').value = DEFAULTS.ocr_rec_lang || 'auto';
+    $('overlay_font_size').value = DEFAULTS.overlay_font_size || 'auto';
+    $('context_inject').checked = DEFAULTS.context_inject !== false;
     $('ai_base_url').value = DEFAULTS.ai_base_url;
     $('ai_api_key').value = DEFAULTS.ai_api_key || '';
     $('ai_model').value = DEFAULTS.ai_model;

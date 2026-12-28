@@ -20,7 +20,7 @@ use ort::{
 };
 
 use crate::capture::Frame;
-use crate::ocr::types::{PLine, RawOcrOutput};
+use crate::ocr::types::{LineRot, PLine, RawOcrOutput};
 
 /// 检测模型最长边上限（1920：1080p 原尺寸无损）
 const MAX_SIDE: usize = 1920;
@@ -44,6 +44,12 @@ struct ModelSet {
     dict: PathBuf,
 }
 
+struct KrRec {
+    session: Session,
+    input: String,
+    chars: Vec<String>,
+}
+
 struct NativeEngine {
     _env: Environment,
     label: &'static str,
@@ -52,6 +58,8 @@ struct NativeEngine {
     det_in: String,
     rec_in: String,
     chars: Vec<String>,
+    kr_paths: Option<(PathBuf, PathBuf)>,
+    kr_rec: Option<KrRec>,
 }
 
 static ENGINE: Mutex<Option<NativeEngine>> = Mutex::new(None);
@@ -150,8 +158,45 @@ fn find_models() -> Option<ModelSet> {
     None
 }
 
+fn find_korean_models() -> Option<(PathBuf, PathBuf)> {
+    let check = |dir: &std::path::Path| -> Option<(PathBuf, PathBuf)> {
+        let m = dir.join("korean_PP-OCRv5_mobile_rec.onnx");
+        let d = dir.join("ppocrv5_korean_dict.txt");
+        if m.is_file() && d.is_file() {
+            Some((m, d))
+        } else {
+            None
+        }
+    };
+    if let Ok(custom) = std::env::var("COPYCAT_MODELS_DIR") {
+        if let Some(p) = check(std::path::Path::new(&custom)) {
+            return Some(p);
+        }
+    }
+    if let Some(p) = check(&crate::core::config::data_dir().join("models")) {
+        return Some(p);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.parent();
+    for _ in 0..5 {
+        if let Some(d) = cur {
+            for cand in [d.join("models"), d.join("engine").join("models")] {
+                if let Some(p) = check(&cand) {
+                    return Some(p);
+                }
+            }
+            cur = d.parent();
+        }
+    }
+    None
+}
+
 pub fn available() -> bool {
     find_dll().is_some() && find_models().is_some()
+}
+
+pub fn korean_available() -> bool {
+    find_korean_models().is_some()
 }
 
 pub fn backend_name() -> &'static str {
@@ -204,6 +249,7 @@ fn ensure_loaded<'a>(slot: &'a mut Option<NativeEngine>) -> Result<&'a mut Nativ
 
     let det_in = det.inputs()[0].name().to_string();
     let rec_in = rec.inputs()[0].name().to_string();
+    let kr_paths = find_korean_models();
 
     *slot = Some(NativeEngine {
         _env: env,
@@ -213,8 +259,49 @@ fn ensure_loaded<'a>(slot: &'a mut Option<NativeEngine>) -> Result<&'a mut Nativ
         det_in,
         rec_in,
         chars,
+        kr_paths,
+        kr_rec: None,
     });
     Ok(slot.as_mut().unwrap())
+}
+
+fn ensure_kr_loaded(eng: &mut NativeEngine) -> Result<bool, String> {
+    if eng.kr_rec.is_some() {
+        return Ok(true);
+    }
+    let Some((ref mpath, ref dpath)) = eng.kr_paths else {
+        return Ok(false);
+    };
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 6))
+        .unwrap_or(4);
+    let session = Session::builder(&eng._env)
+        .map_err(|e| format!("创建韩文 rec Session 失败: {e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| format!("设置韩文 rec 优化级别失败: {e}"))?
+        .with_intra_threads(threads)
+        .map_err(|e| format!("设置韩文 rec 线程数失败: {e}"))?
+        .commit_from_file(mpath)
+        .map_err(|e| format!("加载韩文 rec 模型失败: {e}"))?;
+    let keys_txt = std::fs::read_to_string(dpath)
+        .map_err(|e| format!("读取韩文字符字典失败: {e}"))?;
+    let mut chars = Vec::with_capacity(keys_txt.lines().count() + 2);
+    chars.push("blank".to_string());
+    for line in keys_txt.lines() {
+        chars.push(line.trim_end_matches('\r').to_string());
+    }
+    chars.push(" ".to_string());
+    let input = session.inputs()[0].name().to_string();
+    crate::core::log::log(&format!(
+        "native korean ocr loaded (vocab={})",
+        chars.len()
+    ));
+    eng.kr_rec = Some(KrRec {
+        session,
+        input,
+        chars,
+    });
+    Ok(true)
 }
 
 pub fn warmup() -> Result<(), String> {
@@ -406,6 +493,7 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
         rgb48: Vec<u8>,
     }
     let mut line_boxes: Vec<[f32; 4]> = Vec::with_capacity(det_res.boxes.len());
+    let mut line_rots: Vec<Option<LineRot>> = Vec::with_capacity(det_res.boxes.len());
     let mut line_seg_counts: Vec<usize> = Vec::with_capacity(det_res.boxes.len());
     let mut crops: Vec<CropItem> = Vec::with_capacity(det_res.boxes.len());
     let pad = 2.0f32;
@@ -420,6 +508,18 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
         if x2p <= x1p + 2 || y2p <= y1p + 2 {
             continue;
         }
+        let rot_orig = b.rot.as_ref().map(|r| {
+            let d_u = (r.major * r.minor) * det::UNCLIP_RATIO
+                / (2.0 * (r.major + r.minor)).max(1.0);
+            let extra_w = r.major * 0.08 + (r.minor * 0.5).max(8.0);
+            LineRot {
+                cx: ((r.cx - bp) * inv_scale).clamp(0.0, orig_w as f32),
+                cy: ((r.cy - bp) * inv_scale).clamp(0.0, orig_h as f32),
+                major: (r.major + extra_w + 2.0 * d_u + 2.0 * pad) * inv_scale,
+                minor: (r.minor + 2.0 * d_u + 2.0 * pad) * inv_scale,
+                angle_deg: r.angle_deg,
+            }
+        });
         let (mut crop_rgb, mut cw, mut ch) = if let Some(rot) = b.rot {
             img::crop_rotated_rgb(&padded_rgb, pw, ph, &rot, det::UNCLIP_RATIO, MAX_SIDE, pad)
         } else {
@@ -453,6 +553,7 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
         let oy2 = ((y2p as f32 - bp) * inv_scale).clamp(0.0, orig_h as f32);
         let line_idx = line_boxes.len();
         line_boxes.push([ox1, oy1, ox2, oy2]);
+        line_rots.push(rot_orig);
         line_seg_counts.push(ranges.len());
 
         for (seg_idx, (sx0, sx1)) in ranges.into_iter().enumerate() {
@@ -485,142 +586,194 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
         });
     }
 
-    // 5) 按宽度分桶动态 batch 识别（batch <= 8，降低 padding 浪费）
+    // 5) 按宽度分桶动态 batch 识别（支持 auto / zh_jp / kr 零重复检测热切换）
     let mut order: Vec<usize> = (0..crops.len()).collect();
     order.sort_by_key(|&i| crops[i].nw);
+    let _ = line_seg_counts;
 
-    let mut results: Vec<Option<(String, f32, usize)>> = vec![None; crops.len()];
-    let mut idx = 0usize;
-    while idx < order.len() {
-        let start = idx;
-        let min_w = crops[order[start]].nw;
-        idx += 1;
-        while idx < order.len() && (idx - start) < MAX_BATCH {
-            let w = crops[order[idx]].nw;
-            if w > (min_w as f32 * 1.5 + 32.0) as usize {
-                break;
-            }
+    let run_pass = |rec: &mut Session,
+                    rec_in: &str,
+                    chars: &[String]|
+     -> Result<(Vec<PLine>, usize, f32, f32), String> {
+        let mut results: Vec<Option<(String, f32, usize)>> = vec![None; crops.len()];
+        let mut idx = 0usize;
+        while idx < order.len() {
+            let start = idx;
+            let min_w = crops[order[start]].nw;
             idx += 1;
-        }
-        let bucket = &order[start..idx];
-        let batch_w = bucket.iter().map(|&ci| crops[ci].nw).max().unwrap_or(1);
-        let bsz = bucket.len();
+            while idx < order.len() && (idx - start) < MAX_BATCH {
+                let w = crops[order[idx]].nw;
+                if w > (min_w as f32 * 1.5 + 32.0) as usize {
+                    break;
+                }
+                idx += 1;
+            }
+            let bucket = &order[start..idx];
+            let batch_w = bucket.iter().map(|&ci| crops[ci].nw).max().unwrap_or(1);
+            let bsz = bucket.len();
 
-        let mut input = vec![0.0f32; bsz * 3 * REC_HEIGHT * batch_w];
-        let plane = REC_HEIGHT * batch_w;
-        for (bi, &ci) in bucket.iter().enumerate() {
-            let c = &crops[ci];
-            let base = bi * 3 * plane;
-            for y in 0..REC_HEIGHT {
-                for x in 0..c.nw {
-                    let s = (y * c.nw + x) * 3;
-                    let d = y * batch_w + x;
-                    input[base + d] = (c.rgb48[s] as f32 / 255.0 - 0.5) / 0.5;
-                    input[base + plane + d] = (c.rgb48[s + 1] as f32 / 255.0 - 0.5) / 0.5;
-                    input[base + 2 * plane + d] = (c.rgb48[s + 2] as f32 / 255.0 - 0.5) / 0.5;
+            let mut input = vec![0.0f32; bsz * 3 * REC_HEIGHT * batch_w];
+            let plane = REC_HEIGHT * batch_w;
+            for (bi, &ci) in bucket.iter().enumerate() {
+                let c = &crops[ci];
+                let base = bi * 3 * plane;
+                for y in 0..REC_HEIGHT {
+                    for x in 0..c.nw {
+                        let s = (y * c.nw + x) * 3;
+                        let d = y * batch_w + x;
+                        input[base + d] = (c.rgb48[s] as f32 / 255.0 - 0.5) / 0.5;
+                        input[base + plane + d] = (c.rgb48[s + 1] as f32 / 255.0 - 0.5) / 0.5;
+                        input[base + 2 * plane + d] = (c.rgb48[s + 2] as f32 / 255.0 - 0.5) / 0.5;
+                    }
+                }
+            }
+
+            let tensor = Tensor::from_array(([bsz, 3, REC_HEIGHT, batch_w], input))
+                .map_err(|e| format!("构建 rec 输入张量失败: {e}"))?;
+            let outs = rec
+                .run(ort::inputs![rec_in => tensor])
+                .map_err(|e| format!("rec 推理失败: {e}"))?;
+            let (shape, probs) = outs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| format!("提取 rec 输出失败: {e}"))?;
+            if shape.len() != 3 || shape[1] <= 0 || shape[2] <= 0 {
+                return Err(format!("rec 输出维度异常: {shape:?}"));
+            }
+            let seq_len = shape[1] as usize;
+            let vocab = shape[2] as usize;
+            let needed = bsz
+                .checked_mul(seq_len)
+                .and_then(|n| n.checked_mul(vocab))
+                .ok_or_else(|| "rec 输出尺寸溢出".to_string())?;
+            if probs.len() < needed {
+                return Err("rec 输出缓冲区长度不足".to_string());
+            }
+            for (bi, &ci) in bucket.iter().enumerate() {
+                let slice = &probs[bi * seq_len * vocab..(bi + 1) * seq_len * vocab];
+                let (text, conf, _min_c, low_chars) = rec::ctc_decode_stats(slice, seq_len, vocab, chars);
+                results[ci] = Some((text, conf, low_chars));
+            }
+        }
+
+        let mut seg_buckets: Vec<Vec<(usize, String, f32, usize)>> = vec![Vec::new(); line_boxes.len()];
+        for (ci, c) in crops.iter().enumerate() {
+            if let Some((text, conf, low_chars)) = results[ci].take() {
+                seg_buckets[c.line_idx].push((c.seg_idx, text, conf, low_chars));
+            }
+        }
+
+        let mut lines = Vec::new();
+        let mut dropped_low_conf = 0usize;
+        let mut total_chars = 0usize;
+        let mut total_low_chars = 0usize;
+        let mut min_line_conf = 1.0f32;
+        for (li, mut segs) in seg_buckets.into_iter().enumerate() {
+            if segs.is_empty() {
+                continue;
+            }
+            segs.sort_by_key(|s| s.0);
+            let mut parts: Vec<String> = Vec::new();
+            let mut w_sum = 0usize;
+            let mut conf_sum = 0.0f32;
+            let mut low_chars = 0usize;
+            for (_, txt, cf, lc) in segs {
+                let trimmed = txt.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let clen = trimmed.chars().count();
+                w_sum += clen;
+                conf_sum += cf * clen as f32;
+                low_chars += lc;
+                parts.push(trimmed.to_string());
+            }
+            let text = join_segment_texts(&parts);
+            let conf = if w_sum > 0 { conf_sum / w_sum as f32 } else { 0.0 };
+            if text.trim().is_empty() || rec::is_garbage(&text) {
+                continue;
+            }
+            let threshold = if rec::is_kept_single_symbol(&text) {
+                MIN_CONF_SYMBOL
+            } else {
+                MIN_CONF
+            };
+            if conf < threshold {
+                dropped_low_conf += 1;
+                continue;
+            }
+            let rconf = (conf * 1000.0).round() / 1000.0;
+            total_chars += text.chars().count();
+            total_low_chars += low_chars;
+            if !rec::is_kept_single_symbol(&text) && rconf < min_line_conf {
+                min_line_conf = rconf;
+            }
+            let ob = line_boxes[li];
+            lines.push(PLine {
+                text,
+                left: ob[0],
+                top: ob[1],
+                right: ob[2],
+                bottom: ob[3],
+                conf: rconf,
+                rot: line_rots[li],
+            });
+        }
+        let low_char_ratio = if total_chars > 0 {
+            total_low_chars as f32 / total_chars as f32
+        } else {
+            0.0
+        };
+        let eff_min_line_conf = if lines.is_empty() { 0.0 } else { min_line_conf };
+        Ok((lines, dropped_low_conf, low_char_ratio, eff_min_line_conf))
+    };
+
+    let rec_lang = crate::core::config::current().ocr_rec_lang;
+    let (mut lines, mut dropped_low_conf, mut low_char_ratio, mut eff_min_line_conf) =
+        if rec_lang == "kr" && eng.kr_paths.is_some() {
+            if ensure_kr_loaded(eng)? {
+                let kr = eng.kr_rec.as_mut().unwrap();
+                run_pass(&mut kr.session, kr.input.as_str(), &kr.chars)?
+            } else {
+                run_pass(&mut eng.rec, eng.rec_in.as_str(), &eng.chars)?
+            }
+        } else {
+            run_pass(&mut eng.rec, eng.rec_in.as_str(), &eng.chars)?
+        };
+
+    // auto 模式：中/英/日 识别遇到高丢弃率且本地存在韩文识别模型时，复用同一批 crops 零成本重跑韩文识别
+    if rec_lang == "auto" && eng.kr_paths.is_some() {
+        let low_recall = total_boxes >= 2
+            && ((dropped_low_conf >= 1 && dropped_low_conf * 2 >= total_boxes)
+                || lines.is_empty()
+                || (total_boxes >= 4 && lines.len() * 2 < total_boxes));
+        if low_recall {
+            let def_kept = lines.len();
+            let def_conf_sum: f32 = lines.iter().map(|l| l.conf).sum();
+            if let Ok(true) = ensure_kr_loaded(eng) {
+                let kr = eng.kr_rec.as_mut().unwrap();
+                if let Ok((kr_lines, kr_drop, kr_lcr, kr_min)) =
+                    run_pass(&mut kr.session, kr.input.as_str(), &kr.chars)
+                {
+                    let kr_hangul: usize = kr_lines
+                        .iter()
+                        .flat_map(|l| l.text.chars())
+                        .filter(|&c| ('\u{AC00}'..='\u{D7AF}').contains(&c))
+                        .count();
+                    let kr_conf_sum: f32 = kr_lines.iter().map(|l| l.conf).sum();
+                    if kr_hangul >= 2 && (kr_lines.len() > def_kept || kr_conf_sum > def_conf_sum + 0.3) {
+                        crate::core::log::log(&format!(
+                            "ocr auto-rec switched to korean (lines: {def_kept} -> {}, hangul={kr_hangul}, drop: {dropped_low_conf} -> {kr_drop})",
+                            kr_lines.len()
+                        ));
+                        lines = kr_lines;
+                        dropped_low_conf = kr_drop;
+                        low_char_ratio = kr_lcr;
+                        eff_min_line_conf = kr_min;
+                    }
                 }
             }
         }
-
-        let tensor = Tensor::from_array(([bsz, 3, REC_HEIGHT, batch_w], input))
-            .map_err(|e| format!("构建 rec 输入张量失败: {e}"))?;
-        let outs = eng
-            .rec
-            .run(ort::inputs![eng.rec_in.as_str() => tensor])
-            .map_err(|e| format!("rec 推理失败: {e}"))?;
-        let (shape, probs) = outs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| format!("提取 rec 输出失败: {e}"))?;
-        if shape.len() != 3 || shape[1] <= 0 || shape[2] <= 0 {
-            return Err(format!("rec 输出维度异常: {shape:?}"));
-        }
-        let seq_len = shape[1] as usize;
-        let vocab = shape[2] as usize;
-        let needed = bsz
-            .checked_mul(seq_len)
-            .and_then(|n| n.checked_mul(vocab))
-            .ok_or_else(|| "rec 输出尺寸溢出".to_string())?;
-        if probs.len() < needed {
-            return Err("rec 输出缓冲区长度不足".to_string());
-        }
-
-        for (bi, &ci) in bucket.iter().enumerate() {
-            let slice = &probs[bi * seq_len * vocab..(bi + 1) * seq_len * vocab];
-            let (text, conf, _min_c, low_chars) = rec::ctc_decode_stats(slice, seq_len, vocab, &eng.chars);
-            results[ci] = Some((text, conf, low_chars));
-        }
     }
-
-    // 6) 合并超宽行分段结果并按分层置信度过滤
-    let mut seg_buckets: Vec<Vec<(usize, String, f32, usize)>> = vec![Vec::new(); line_boxes.len()];
-    for (ci, c) in crops.iter().enumerate() {
-        if let Some((text, conf, low_chars)) = results[ci].take() {
-            seg_buckets[c.line_idx].push((c.seg_idx, text, conf, low_chars));
-        }
-    }
-    let _ = line_seg_counts;
-
-    let mut lines = Vec::new();
-    let mut dropped_low_conf = 0usize;
-    let mut total_chars = 0usize;
-    let mut total_low_chars = 0usize;
-    let mut min_line_conf = 1.0f32;
-    for (li, mut segs) in seg_buckets.into_iter().enumerate() {
-        if segs.is_empty() {
-            continue;
-        }
-        segs.sort_by_key(|s| s.0);
-        let mut parts: Vec<String> = Vec::new();
-        let mut w_sum = 0usize;
-        let mut conf_sum = 0.0f32;
-        let mut low_chars = 0usize;
-        for (_, txt, cf, lc) in segs {
-            let trimmed = txt.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let clen = trimmed.chars().count();
-            w_sum += clen;
-            conf_sum += cf * clen as f32;
-            low_chars += lc;
-            parts.push(trimmed.to_string());
-        }
-        let text = join_segment_texts(&parts);
-        let conf = if w_sum > 0 { conf_sum / w_sum as f32 } else { 0.0 };
-        if text.trim().is_empty() || rec::is_garbage(&text) {
-            continue;
-        }
-        let threshold = if rec::is_kept_single_symbol(&text) {
-            MIN_CONF_SYMBOL
-        } else {
-            MIN_CONF
-        };
-        if conf < threshold {
-            dropped_low_conf += 1;
-            continue;
-        }
-        let rconf = (conf * 1000.0).round() / 1000.0;
-        total_chars += text.chars().count();
-        total_low_chars += low_chars;
-        if !rec::is_kept_single_symbol(&text) && rconf < min_line_conf {
-            min_line_conf = rconf;
-        }
-        let ob = line_boxes[li];
-        lines.push(PLine {
-            text,
-            left: ob[0],
-            top: ob[1],
-            right: ob[2],
-            bottom: ob[3],
-            conf: rconf,
-        });
-    }
-    let low_char_ratio = if total_chars > 0 {
-        total_low_chars as f32 / total_chars as f32
-    } else {
-        0.0
-    };
-    let eff_min_line_conf = if lines.is_empty() { 0.0 } else { min_line_conf };
 
     Ok(RawOcrOutput {
         lines,

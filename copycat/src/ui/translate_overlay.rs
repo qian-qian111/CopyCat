@@ -39,6 +39,94 @@ const VK_ESCAPE: i32 = 0x1B;
 const CARD_ALPHA: u8 = 255;
 /// 控制胶囊透明度
 const CAPSULE_ALPHA: u8 = 238;
+const CAPSULE_WIDTH_DP: i32 = 308;
+
+/// 覆盖层字号偏好：`auto`（整页上中位数均衡）、`auto-2`/`auto+2`（均衡偏移）、固定目标像素（塞不下时局部微缩防截断）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontSizePref {
+    Auto,
+    AutoDelta(i32),
+    Fixed(i32),
+}
+
+impl FontSizePref {
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto-2" => Self::AutoDelta(-2),
+            "auto+2" => Self::AutoDelta(2),
+            "11" => Self::Fixed(11),
+            "14" => Self::Fixed(14),
+            "16" => Self::Fixed(16),
+            "19" => Self::Fixed(19),
+            "22" => Self::Fixed(22),
+            _ => Self::Auto,
+        }
+    }
+
+    fn next_key(s: &str) -> &'static str {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => "auto+2",
+            "auto+2" => "16",
+            "16" => "19",
+            "19" => "22",
+            "22" => "14",
+            "14" => "11",
+            "11" => "auto-2",
+            _ => "auto",
+        }
+    }
+
+    fn short_label(s: &str) -> &'static str {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto-2" => "自-2",
+            "auto+2" => "自+2",
+            "11" => "11px",
+            "14" => "14px",
+            "16" => "16px",
+            "19" => "19px",
+            "22" => "22px",
+            _ => "自动",
+        }
+    }
+}
+
+/// 纯函数：根据整页候选字号计算 60% 上中位数均衡目标值（参照 BallonsTranslator `upper_median`）。
+fn upper_median(vals: &mut [i32]) -> Option<i32> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable();
+    let idx = (vals.len() * 6 / 10).min(vals.len() - 1);
+    Some(vals[idx])
+}
+
+/// 纯函数：把单框最大可容字号与整页均衡目标合成为最终渲染字号（绝不超越 max_fit 避免截断）。
+#[allow(clippy::too_many_arguments)]
+fn choose_harmonized_font_px(
+    pref: FontSizePref,
+    body_target: i32,
+    ideal: i32,
+    max_fit: i32,
+    is_heading: bool,
+    is_micro: bool,
+    min_px: i32,
+    max_px: i32,
+    dpi: i32,
+) -> i32 {
+    let target = match pref {
+        FontSizePref::Auto | FontSizePref::AutoDelta(_) => {
+            if is_heading {
+                ideal.max(body_target)
+            } else if is_micro {
+                ideal
+            } else {
+                body_target
+            }
+        }
+        FontSizePref::Fixed(dp) => (dp * dpi + 48) / 96,
+    };
+    target.clamp(min_px, max_px).min(max_fit).max(min_px)
+}
 
 struct OverlayState {
     origin_x: i32,
@@ -393,6 +481,131 @@ unsafe fn measure_fit_font(
     Some((font_px, draw_rc))
 }
 
+unsafe fn measure_at_font(rc: RECT, text: &str, font_px: i32, dpi_min: i32) -> Option<RECT> {
+    let pad_x = ((rc.right - rc.left) / 30).clamp(3, 8);
+    let box_total_h = rc.bottom - rc.top;
+    let pad_y = if box_total_h < dpi_min * 2 + 4 {
+        1
+    } else {
+        (box_total_h / 20).clamp(2, 5)
+    };
+    let inner = RECT {
+        left: rc.left + pad_x,
+        top: rc.top + pad_y,
+        right: (rc.right - pad_x).max(rc.left + pad_x + 4),
+        bottom: (rc.bottom - pad_y).max(rc.top + pad_y + 4),
+    };
+    let box_w = inner.right - inner.left;
+    let box_h = inner.bottom - inner.top;
+    let mut u16_buf: Vec<u16> = text.encode_utf16().collect();
+    if u16_buf.is_empty() || box_w <= 2 || box_h <= 2 {
+        return None;
+    }
+    let mdc = CreateCompatibleDC(None);
+    if mdc.is_invalid() {
+        return None;
+    }
+    let f = make_font(font_px, false);
+    let old = SelectObject(mdc, f);
+    let mut calc = RECT { left: 0, top: 0, right: box_w, bottom: 0 };
+    let _ = DrawTextW(
+        mdc,
+        &mut u16_buf,
+        &mut calc,
+        DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+    );
+    SelectObject(mdc, old);
+    let _ = DeleteObject(f);
+    let _ = DeleteDC(mdc);
+    let measured_h = calc.bottom - calc.top;
+    if measured_h > box_h {
+        return None;
+    }
+    let dy = ((box_h - measured_h) / 2).max(0);
+    Some(RECT {
+        left: inner.left,
+        top: inner.top + dy,
+        right: inner.right,
+        bottom: inner.bottom,
+    })
+}
+
+/// 在预乘画布上以指定旋转角（度数，顺时针 x 右 y 下）双线性采样合成一个本地水平 RGBA 卡片，彻底解决倾斜图文叠字。
+#[allow(clippy::too_many_arguments)]
+fn draw_rotated_card_onto_canvas(
+    dst: &mut [u8],
+    dw: i32,
+    dh: i32,
+    src: &[u8],
+    sw: i32,
+    sh: i32,
+    center_x: f32,
+    center_y: f32,
+    angle_deg: f32,
+) {
+    let rad = angle_deg.to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    let hw = sw as f32 * 0.5;
+    let hh = sh as f32 * 0.5;
+    let ext_x = (hw * cos.abs() + hh * sin.abs()).ceil() as i32 + 2;
+    let ext_y = (hw * sin.abs() + hh * cos.abs()).ceil() as i32 + 2;
+    let x0 = (center_x as i32 - ext_x).max(0);
+    let x1 = (center_x as i32 + ext_x).min(dw);
+    let y0 = (center_y as i32 - ext_y).max(0);
+    let y1 = (center_y as i32 + ext_y).min(dh);
+
+    let sample_bilinear = |u: f32, v: f32| -> [u8; 4] {
+        if u < -0.5 || v < -0.5 || u > (sw as f32 - 0.5) || v > (sh as f32 - 0.5) {
+            return [0, 0, 0, 0];
+        }
+        let ux = u.clamp(0.0, (sw - 1) as f32);
+        let vy = v.clamp(0.0, (sh - 1) as f32);
+        let ix0 = ux.floor() as i32;
+        let iy0 = vy.floor() as i32;
+        let ix1 = (ix0 + 1).min(sw - 1);
+        let iy1 = (iy0 + 1).min(sh - 1);
+        let fx = ux - ix0 as f32;
+        let fy = vy - iy0 as f32;
+        let px = |x: i32, y: i32| -> [f32; 4] {
+            let o = ((y * sw + x) * 4) as usize;
+            [src[o] as f32, src[o + 1] as f32, src[o + 2] as f32, src[o + 3] as f32]
+        };
+        let p00 = px(ix0, iy0);
+        let p10 = px(ix1, iy0);
+        let p01 = px(ix0, iy1);
+        let p11 = px(ix1, iy1);
+        let mut out = [0u8; 4];
+        for c in 0..4 {
+            let top = p00[c] * (1.0 - fx) + p10[c] * fx;
+            let bot = p01[c] * (1.0 - fx) + p11[c] * fx;
+            out[c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    };
+
+    for y in y0..y1 {
+        let dy = y as f32 + 0.5 - center_y;
+        let row = (y * dw * 4) as usize;
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - center_x;
+            let u = dx * cos + dy * sin + hw - 0.5;
+            let v = -dx * sin + dy * cos + hh - 0.5;
+            let s = sample_bilinear(u, v);
+            let sa = s[3] as u32;
+            if sa == 0 {
+                continue;
+            }
+            let inv = 255 - sa;
+            let off = row + (x * 4) as usize;
+            dst[off] = (s[0] as u32 + (dst[off] as u32 * inv + 127) / 255).min(255) as u8;
+            dst[off + 1] = (s[1] as u32 + (dst[off + 1] as u32 * inv + 127) / 255).min(255) as u8;
+            dst[off + 2] = (s[2] as u32 + (dst[off + 2] as u32 * inv + 127) / 255).min(255) as u8;
+            dst[off + 3] = (sa + (dst[off + 3] as u32 * inv + 127) / 255).min(255) as u8;
+        }
+    }
+}
+
 unsafe fn push_layered_window(
     hwnd: HWND,
     ox: i32,
@@ -456,17 +669,30 @@ unsafe fn render_overlay(hwnd: HWND) {
     let canvas = std::slice::from_raw_parts_mut(bits, canvas_bytes);
     canvas.fill(0);
 
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
     let min_px = dpi_scale(hwnd, 8);
     let max_px = dpi_scale(hwnd, 26);
     let radius = dpi_scale(hwnd, 5) as f32;
     let expand = dpi_scale(hwnd, 1);
+    let pref = FontSizePref::parse(&crate::core::config::current().overlay_font_size);
+    let delta_px = match pref {
+        FontSizePref::AutoDelta(d) => dpi_scale(hwnd, d),
+        _ => 0,
+    };
 
-    // 先收集有效卡片矩形，消除垂直重叠（防止下一行卡片底色盖掉上一行文字）
+    // 拆分正交卡片与倾斜旋转卡片：正交卡片做重叠中线切分；倾斜卡片独立做旋转绘制防叠字
     let mut items: Vec<(RECT, &TextBlock, &str)> = Vec::with_capacity(blocks.len());
+    let mut tilted: Vec<(&TextBlock, &str, crate::ocr::types::LineRot)> = Vec::new();
     for b in &blocks {
         let text = b.translated.trim();
         if text.is_empty() || is_unchanged_translation(&b.text, text) || !has_cjk(text) {
             continue;
+        }
+        if let Some(rot) = b.rot {
+            if rot.angle_deg.abs() >= 5.0 && rot.major >= 12.0 && rot.minor >= 8.0 {
+                tilted.push((b, text, rot));
+                continue;
+            }
         }
         let brc = RECT {
             left: (b.left - ox - expand).max(0),
@@ -481,13 +707,66 @@ unsafe fn render_overlay(hwnd: HWND) {
     }
     resolve_vertical_overlaps(&mut items);
 
-    // 预先测量适配字号：最小字号仍放不下时不画空卡片也不画省略号，保留原图可见并记日志
-    let mut fitted: Vec<(RECT, &TextBlock, &str, i32, RECT)> = Vec::with_capacity(items.len());
+    // 两阶段整页字号均衡（参照 BallonsTranslator upper-median + manga-image-translator 偏移/底线）：
+    // Pass A: 计算每块最大无溢出字号 max_fit 与理想字号 ideal，并统计正文上中位数
+    let mut lhs: Vec<f32> = items.iter().map(|(_, b, _)| b.avg_line_h.max(8.0)).collect();
+    lhs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_lh = lhs.get(lhs.len() / 2).copied().unwrap_or(16.0);
+
+    struct Measured<'a> {
+        brc: RECT,
+        blk: &'a TextBlock,
+        text: &'a str,
+        max_fit: i32,
+        ideal: i32,
+        is_heading: bool,
+        is_micro: bool,
+    }
+    let mut measured: Vec<Measured<'_>> = Vec::with_capacity(items.len());
+    let mut body_cands: Vec<i32> = Vec::new();
     let mut overflow_skipped = 0usize;
     for (brc, b, text) in items {
-        let line_cap = ((b.avg_line_h * 0.72).round() as i32).clamp(min_px, max_px);
-        if let Some((font_px, draw_rc)) = measure_fit_font(brc, text, min_px, line_cap) {
-            fitted.push((brc, b, text, font_px, draw_rc));
+        if let Some((max_fit, _)) = measure_fit_font(brc, text, min_px, max_px) {
+            let is_heading = b.avg_line_h >= med_lh * 1.18 && text.chars().count() <= 36;
+            let is_micro = b.avg_line_h <= med_lh * 0.72 && !is_heading;
+            let ratio = if is_heading { 0.86 } else if is_micro { 0.82 } else { 0.80 };
+            let ideal = ((b.avg_line_h * ratio).round() as i32 + delta_px).clamp(min_px, max_px);
+            if !is_heading && !is_micro {
+                body_cands.push(ideal.min(max_fit));
+            }
+            measured.push(Measured {
+                brc,
+                blk: b,
+                text,
+                max_fit,
+                ideal,
+                is_heading,
+                is_micro,
+            });
+        } else {
+            overflow_skipped += 1;
+        }
+    }
+    let body_target = upper_median(&mut body_cands).unwrap_or(dpi_scale(hwnd, 14));
+
+    // Pass B: 应用整页均衡字号或用户指定型号（若单个极窄框塞不下仍局部回落到 max_fit，绝不打省略号）
+    let mut fitted: Vec<(RECT, &TextBlock, &str, i32, RECT)> = Vec::with_capacity(measured.len());
+    for m in measured {
+        let chosen = choose_harmonized_font_px(
+            pref,
+            body_target,
+            m.ideal,
+            m.max_fit,
+            m.is_heading,
+            m.is_micro,
+            min_px,
+            max_px,
+            dpi,
+        );
+        if let Some(draw_rc) = measure_at_font(m.brc, m.text, chosen, min_px) {
+            fitted.push((m.brc, m.blk, m.text, chosen, draw_rc));
+        } else if let Some((fallback_px, draw_rc)) = measure_fit_font(m.brc, m.text, min_px, m.max_fit) {
+            fitted.push((m.brc, m.blk, m.text, fallback_px, draw_rc));
         } else {
             overflow_skipped += 1;
         }
@@ -498,7 +777,7 @@ unsafe fn render_overlay(hwnd: HWND) {
         ));
     }
 
-    // Pass 1：先画全部圆角软底卡片
+    // Pass 1：先画全部正交圆角软底卡片
     for (brc, b, _, _, _) in &fitted {
         draw_rounded_card(
             canvas,
@@ -511,10 +790,58 @@ unsafe fn render_overlay(hwnd: HWND) {
             Some(soft_border_rgb(b.bg_rgb)),
         );
     }
-    // Pass 2：再画全部完整译文（无 DT_END_ELLIPSIS）
+    // Pass 2：再画全部正交完整译文（无 DT_END_ELLIPSIS）
     let draw_flags = DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
     for (_, b, text, font_px, draw_rc) in &fitted {
         draw_text_onto_canvas(canvas, w, h, *draw_rc, text, b.fg_rgb, *font_px, false, draw_flags);
+    }
+
+    // Pass 3：倾斜文字按检测角度旋转绘制卡片与译文（零 AABB 互压叠字）
+    for (b, text, rot) in tilted {
+        let cw = (rot.major.round() as i32 + dpi_scale(hwnd, 8)).clamp(24, w.max(24).min(2048));
+        let ch = (rot.minor.round() as i32 + dpi_scale(hwnd, 6)).clamp(18, h.max(18).min(512));
+        let Some(local_bytes) = crate::capture::checked_bgra_len(cw, ch) else { continue };
+        let local_rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
+        let target_hi = match pref {
+            FontSizePref::Fixed(dp) => dpi_scale(hwnd, dp).clamp(min_px, max_px),
+            _ => ((rot.minor * 0.78).round() as i32 + delta_px).clamp(min_px, max_px),
+        };
+        let Some((fpx, draw_rc)) = measure_fit_font(local_rc, text, min_px, target_hi) else {
+            continue;
+        };
+        let mut local = vec![0u8; local_bytes];
+        draw_rounded_card(
+            &mut local,
+            cw,
+            ch,
+            local_rc,
+            radius,
+            b.bg_rgb,
+            CARD_ALPHA,
+            Some(soft_border_rgb(b.bg_rgb)),
+        );
+        draw_text_onto_canvas(
+            &mut local,
+            cw,
+            ch,
+            draw_rc,
+            text,
+            b.fg_rgb,
+            fpx,
+            false,
+            DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+        );
+        draw_rotated_card_onto_canvas(
+            canvas,
+            w,
+            h,
+            &local,
+            cw,
+            ch,
+            rot.cx - ox as f32,
+            rot.cy - oy as f32,
+            rot.angle_deg,
+        );
     }
 
     push_layered_window(hwnd, ox, oy, w, h, dc);
@@ -533,12 +860,13 @@ unsafe fn render_overlay(hwnd: HWND) {
     let _ = DeleteDC(dc);
 }
 
-/// 控制胶囊 4 键切分边界：[看原文/看译文, 穿透, 钉住, ×]
-fn capsule_splits(w: i32) -> (i32, i32, i32) {
-    let x1 = w * 32 / 100;
-    let x2 = w * 60 / 100;
-    let x3 = w * 86 / 100;
-    (x1, x2, x3)
+/// 控制胶囊 5 键切分边界：[看原文/看译文, 穿透, 钉住, 字号, ×]
+fn capsule_splits(w: i32) -> (i32, i32, i32, i32) {
+    let x1 = w * 27 / 100;
+    let x2 = w * 46 / 100;
+    let x3 = w * 65 / 100;
+    let x4 = w * 86 / 100;
+    (x1, x2, x3, x4)
 }
 
 unsafe fn render_capsule(cap: HWND, show_win: bool) {
@@ -554,7 +882,7 @@ unsafe fn render_capsule(cap: HWND, show_win: bool) {
             g.pinned,
         )
     };
-    let cw = dpi_scale(cap, 268);
+    let cw = dpi_scale(cap, CAPSULE_WIDTH_DP);
     let ch = dpi_scale(cap, 32);
     let (vx, vy, vw, vh) = crate::capture::virtual_screen();
     let cx = (ox + w - cw).clamp(vx + 6, (vx + vw - cw - 6).max(vx + 6));
@@ -582,7 +910,7 @@ unsafe fn render_capsule(cap: HWND, show_win: bool) {
         Some(([88, 98, 118], 130)),
     );
 
-    let (x1, x2, x3) = capsule_splits(cw);
+    let (x1, x2, x3, x4) = capsule_splits(cw);
     let pad = 3;
     let inner_r = radius - 2.0;
     if show_orig {
@@ -625,7 +953,7 @@ unsafe fn render_capsule(cap: HWND, show_win: bool) {
     // 柔和竖分隔线
     let div_y0 = dpi_scale(cap, 8);
     let div_y1 = ch - div_y0;
-    for dx in [x1, x2, x3] {
+    for dx in [x1, x2, x3, x4] {
         if dx <= 0 || dx >= cw {
             continue;
         }
@@ -642,7 +970,7 @@ unsafe fn render_capsule(cap: HWND, show_win: bool) {
     if auto_armed {
         // 左侧圆点提示 Smart Lock 自动跟翻已武装（点击 × 或按 Esc 即可撤防）
         let dr = dpi_scale(cap, 3).max(2) as f32;
-        let dcx = dpi_scale(cap, 13) as f32;
+        let dcx = dpi_scale(cap, 12) as f32;
         let dcy = (ch as f32) * 0.5;
         let dy0 = (dcy - dr - 1.0).max(0.0) as i32;
         let dy1 = (dcy + dr + 2.0).min(ch as f32) as i32;
@@ -659,7 +987,8 @@ unsafe fn render_capsule(cap: HWND, show_win: bool) {
             }
         }
     }
-    let left_text_x = if auto_armed { dpi_scale(cap, 16) } else { 2 };
+    let left_text_x = if auto_armed { dpi_scale(cap, 15) } else { 2 };
+    let font_lbl = FontSizePref::short_label(&crate::core::config::current().overlay_font_size);
     draw_text_onto_canvas(
         canvas,
         cw,
@@ -697,7 +1026,18 @@ unsafe fn render_capsule(cap: HWND, show_win: bool) {
         canvas,
         cw,
         ch,
-        RECT { left: x3, top: 0, right: cw - 2, bottom: ch },
+        RECT { left: x3, top: 0, right: x4, bottom: ch },
+        font_lbl,
+        fg,
+        font_px,
+        true,
+        flags,
+    );
+    draw_text_onto_canvas(
+        canvas,
+        cw,
+        ch,
+        RECT { left: x4, top: 0, right: cw - 2, bottom: ch },
         "×",
         fg,
         font_px + 2,
@@ -786,13 +1126,15 @@ unsafe extern "system" fn capsule_wndproc(
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let (x1, x2, x3) = capsule_splits(rc.right - rc.left);
+            let (x1, x2, x3, x4) = capsule_splits(rc.right - rc.left);
             if x < x1 {
                 toggle_orig();
             } else if x < x2 {
                 toggle_passthrough();
             } else if x < x3 {
                 toggle_pin();
+            } else if x < x4 {
+                cycle_font_size();
             } else {
                 disarm_auto_lock("capsule_close");
                 hide();
@@ -856,7 +1198,7 @@ pub fn init(instance: isize) {
             WS_POPUP,
             0,
             0,
-            268,
+            CAPSULE_WIDTH_DP,
             32,
             None,
             None,
@@ -1108,6 +1450,12 @@ pub fn disarm_auto_lock(reason: &str) {
             crate::core::log::log(&format!("auto-translate lock disarmed ({reason})"));
         }
     }
+    if matches!(
+        reason,
+        "esc" | "capsule_close" | "tray_close" | "disabled_or_paused" | "tray_toggle_off"
+    ) {
+        crate::ocr::ai::clear_rolling_context();
+    }
 }
 
 /// 纯函数：判断 Smart Lock 是否应在滚停防抖后触发自动重译（便于单元测试）。
@@ -1327,6 +1675,21 @@ pub fn toggle_passthrough() {
     post_sync();
 }
 
+/// 点击胶囊「字号」按钮实时循环切换覆盖层字号预设并零 API 重绘。
+pub fn cycle_font_size() {
+    if !is_visible() {
+        return;
+    }
+    let next = crate::core::config::update(|c| {
+        c.overlay_font_size = FontSizePref::next_key(&c.overlay_font_size).to_string();
+    });
+    crate::core::log::log(&format!(
+        "translate overlay font_size -> {}",
+        next.overlay_font_size
+    ));
+    post_sync();
+}
+
 pub fn toggle_pin() {
     if !is_visible() {
         return;
@@ -1397,8 +1760,36 @@ mod tests {
     fn rounded_sdf_and_capsule_layout_are_valid() {
         assert!(rounded_rect_sdf(50.0, 50.0, 0.0, 0.0, 100.0, 100.0, 8.0) < 0.0);
         assert!(rounded_rect_sdf(0.0, 0.0, 0.0, 0.0, 100.0, 100.0, 8.0) > 0.0);
-        let (x1, x2, x3) = capsule_splits(268);
-        assert!(0 < x1 && x1 < x2 && x2 < x3 && x3 < 268);
+        let (x1, x2, x3, x4) = capsule_splits(CAPSULE_WIDTH_DP);
+        assert!(0 < x1 && x1 < x2 && x2 < x3 && x3 < x4 && x4 < CAPSULE_WIDTH_DP);
+    }
+
+    #[test]
+    fn harmonized_font_size_uses_upper_median_and_respects_fixed_presets() {
+        let mut sample = vec![12, 13, 14, 15, 18];
+        assert_eq!(upper_median(&mut sample), Some(15));
+        assert_eq!(FontSizePref::next_key("auto"), "auto+2");
+        assert_eq!(FontSizePref::short_label("auto+2"), "自+2");
+        assert_eq!(
+            choose_harmonized_font_px(FontSizePref::Auto, 15, 14, 20, false, false, 8, 26, 96),
+            15
+        );
+        assert_eq!(
+            choose_harmonized_font_px(FontSizePref::Auto, 15, 14, 13, false, false, 8, 26, 96),
+            13
+        );
+        assert_eq!(
+            choose_harmonized_font_px(FontSizePref::Auto, 15, 21, 24, true, false, 8, 26, 96),
+            21
+        );
+        assert_eq!(
+            choose_harmonized_font_px(FontSizePref::Fixed(19), 15, 14, 22, false, false, 8, 26, 96),
+            19
+        );
+        assert_eq!(
+            choose_harmonized_font_px(FontSizePref::Fixed(19), 15, 14, 14, false, false, 8, 26, 96),
+            14
+        );
     }
 
     #[test]

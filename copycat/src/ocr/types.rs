@@ -11,6 +11,16 @@ pub struct OcrLine {
     pub bottom: f32,
 }
 
+/// 倾斜检测框（原图局部物理像素坐标），供覆盖层旋转绘制防叠字。
+#[derive(Debug, Clone, Copy)]
+pub struct LineRot {
+    pub cx: f32,
+    pub cy: f32,
+    pub major: f32,
+    pub minor: f32,
+    pub angle_deg: f32,
+}
+
 /// 带置信度的识别行（原生 PP-OCR 输出）。
 #[derive(Debug, Clone)]
 pub struct PLine {
@@ -20,6 +30,7 @@ pub struct PLine {
     pub right: f32,
     pub bottom: f32,
     pub conf: f32,
+    pub rot: Option<LineRot>,
 }
 
 /// 单个可保留的窄高代码/数学符号（在垃圾过滤、低置信度阈值与最终清洗之间共享，避免规则漂移）。
@@ -242,6 +253,7 @@ mod tests {
             right: 100.0,
             bottom: 20.0,
             conf,
+            rot: None,
         }
     }
 

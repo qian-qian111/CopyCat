@@ -6,14 +6,113 @@
 //! 流程：截图 -> PNG -> base64 -> POST -> 取出文本 -> 写剪贴板。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::core::util::truncate;
 use base64::Engine;
 use serde::Deserialize;
 
-const TRANS_CACHE_MAX: usize = 512;
-const TRANS_PROMPT_VER: &str = "p5";
+const TRANS_CACHE_MAX: usize = 1024;
+const TRANS_PROMPT_VER: &str = "p6";
+const ROLLING_CTX_MAX_CHARS: usize = 160;
+const ROLLING_CTX_TTL_SECS: u64 = 300;
+
+/// 复用 HTTP/TLS 连接池（ureq Agent），避免多 chunk / 连续滚停翻译时重复 TCP+TLS 握手（每次省 ~200-600ms）。
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(10))
+            .timeout_read(std::time::Duration::from_secs(60))
+            .timeout_write(std::time::Duration::from_secs(20))
+            .build()
+    })
+}
+
+struct RollingContext {
+    snippet: String,
+    updated_at: std::time::Instant,
+}
+
+static ROLLING_CTX: Mutex<Option<RollingContext>> = Mutex::new(None);
+
+/// 清空滚动阅读上下文（新手动框选 / 按 Esc / 撤防时调用，防止不相关图片串扰）。
+pub fn clear_rolling_context() {
+    if let Ok(mut g) = ROLLING_CTX.lock() {
+        *g = None;
+    }
+}
+
+fn current_rolling_context() -> String {
+    let Ok(g) = ROLLING_CTX.lock() else {
+        return String::new();
+    };
+    match g.as_ref() {
+        Some(ctx) if ctx.updated_at.elapsed().as_secs() <= ROLLING_CTX_TTL_SECS => {
+            ctx.snippet.clone()
+        }
+        _ => String::new(),
+    }
+}
+
+fn update_rolling_context(translated: &[String]) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for t in translated.iter().rev() {
+        let s = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        if s.chars().count() < 6 {
+            continue;
+        }
+        let clipped: String = s.chars().take(76).collect();
+        let clen = clipped.chars().count();
+        if used + clen > ROLLING_CTX_MAX_CHARS && !parts.is_empty() {
+            break;
+        }
+        used += clen;
+        parts.push(clipped);
+        if parts.len() >= 2 {
+            break;
+        }
+    }
+    if parts.is_empty() {
+        return;
+    }
+    parts.reverse();
+    if let Ok(mut g) = ROLLING_CTX.lock() {
+        *g = Some(RollingContext {
+            snippet: parts.join(" / "),
+            updated_at: std::time::Instant::now(),
+        });
+    }
+}
+
+/// 紧凑术语表摘要（用于注入 prompt；空则返回空串，零额外 Token 开销）及短指纹（用于缓存失效）。
+fn glossary_prompt_and_tag(enabled: bool) -> (String, usize, u64) {
+    if !enabled {
+        return (String::new(), 0, 0);
+    }
+    let raw = crate::core::config::load_glossary_text();
+    let entries = crate::core::config::parse_glossary_entries(&raw);
+    if entries.is_empty() {
+        return (String::new(), 0, 0);
+    }
+    let mut hash: u64 = 1469598103934665603;
+    let items: Vec<String> = entries
+        .iter()
+        .map(|(k, v)| {
+            for b in k.bytes().chain(b"=".iter().copied()).chain(v.bytes()) {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(1099511628211);
+            }
+            if k == v {
+                format!("{k}(保留)")
+            } else {
+                format!("{k}→{v}")
+            }
+        })
+        .collect();
+    (items.join("；"), entries.len(), hash)
+}
 
 struct TransCache {
     map: HashMap<String, String>,
@@ -59,7 +158,18 @@ impl TransCache {
 
 static TRANS_CACHE: Mutex<Option<TransCache>> = Mutex::new(None);
 
+#[cfg(test)]
 fn cache_key(base_url: &str, model: &str, target: &str, text: &str) -> String {
+    cache_key_with_gloss(base_url, model, target, 0, text)
+}
+
+fn cache_key_with_gloss(
+    base_url: &str,
+    model: &str,
+    target: &str,
+    gloss_hash: u64,
+    text: &str,
+) -> String {
     let ep = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
     // 保留换行语义（避免代码/多行列表与单行误合并），仅折叠每行内部连续水平空白
     let norm = text
@@ -67,7 +177,7 @@ fn cache_key(base_url: &str, model: &str, target: &str, text: &str) -> String {
         .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
         .join("\n");
-    format!("{TRANS_PROMPT_VER}|{ep}|{model}|{target}|{norm}")
+    format!("{TRANS_PROMPT_VER}|{ep}|{model}|{target}|{gloss_hash:x}|{norm}")
 }
 
 fn cache_get(key: &str) -> Option<String> {
@@ -394,6 +504,12 @@ pub fn translate_blocks_with_stats(
     }
 
     let base = cfg.ai_base_url.trim().trim_end_matches('/');
+    let (gloss_str, gloss_n, gloss_hash) = glossary_prompt_and_tag(cfg.context_inject);
+    let ctx_str = if cfg.context_inject {
+        current_rolling_context()
+    } else {
+        String::new()
+    };
     let mut out = vec![String::new(); texts.len()];
     let mut cache_hits = 0usize;
     // 批内去重：相同归一化文本只发一次（例如论文里出现 4 次的 Google Brain），译完回填全部位置
@@ -405,7 +521,7 @@ pub fn translate_blocks_with_stats(
     let mut uid_slots: Vec<Vec<usize>> = Vec::new();
 
     for (i, t) in texts.iter().enumerate() {
-        let k = cache_key(base, &model, target, t);
+        let k = cache_key_with_gloss(base, &model, target, gloss_hash, t);
         if let Some(hit) = cache_get(&k) {
             out[i] = hit;
             cache_hits += 1;
@@ -433,13 +549,19 @@ pub fn translate_blocks_with_stats(
         });
     }
 
-    const CHUNK_SIZE: usize = 7;
-    const MAX_WORKERS: usize = 2;
+    const CHUNK_SIZE: usize = 8;
+    const MAX_WORKERS: usize = 3;
     let url = format!("{base}/chat/completions");
     let api_key = cfg.ai_api_key.trim().to_string();
     let target_name = if target == "en" { "English" } else { "简体中文" };
+    if gloss_n > 0 || !ctx_str.is_empty() {
+        crate::core::log::log(&format!(
+            "translate ctx inject: gloss={gloss_n} ctx_chars={}",
+            ctx_str.chars().count()
+        ));
+    }
 
-    // 按 ≤7 条切分，最多 2 路并发（规避小模型长数组漏项及尾延迟，同时避免触发免费档 429）
+    // 按 ≤8 条切分，最多 3 路复用连接池并发（兼顾大页吞吐与限流）
     let chunks: Vec<&[String]> = unique_masked.chunks(CHUNK_SIZE).collect();
     let mut merged: Vec<Option<String>> = vec![None; unique_texts.len()];
     let mut first_err: Option<String> = None;
@@ -462,7 +584,9 @@ pub fn translate_blocks_with_stats(
                     let u = url.as_str();
                     let k = api_key.as_str();
                     let m = model.as_str();
-                    s.spawn(move || request_indexed_chunk(u, k, m, chunk, target_name))
+                    let gl = gloss_str.as_str();
+                    let cx = ctx_str.as_str();
+                    s.spawn(move || request_indexed_chunk(u, k, m, chunk, target_name, gl, cx))
                 })
                 .collect();
             for h in handles {
@@ -511,7 +635,7 @@ pub fn translate_blocks_with_stats(
                 continue;
             }
             std::thread::sleep(std::time::Duration::from_millis(380));
-            match request_indexed_chunk(&url, &api_key, &model, chunk, target_name) {
+            match request_indexed_chunk(&url, &api_key, &model, chunk, target_name, &gloss_str, &ctx_str) {
                 Ok(items) => {
                     any_ok = true;
                     crate::core::log::log(&format!(
@@ -601,6 +725,9 @@ pub fn translate_blocks_with_stats(
             out[slot] = val.clone();
         }
     }
+    if cfg.context_inject && target == "zh" {
+        update_rolling_context(&out);
+    }
     Ok(BatchTranslateResult {
         texts: out,
         cache_hits,
@@ -641,19 +768,28 @@ fn request_indexed_chunk(
     model: &str,
     chunk: &[String],
     target_name: &str,
+    glossary: &str,
+    rolling_ctx: &str,
 ) -> Result<Vec<Option<String>>, String> {
     let mut map = serde_json::Map::with_capacity(chunk.len());
     for (i, t) in chunk.iter().enumerate() {
         map.insert(i.to_string(), serde_json::Value::String(t.clone()));
     }
     let input_json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+    let mut extras = String::new();
+    if !glossary.is_empty() {
+        extras.push_str(&format!("\n术语表（严格遵循）：{glossary}"));
+    }
+    if !rolling_ctx.is_empty() {
+        extras.push_str(&format!("\n上文参考（仅供保持用词一致，切勿输出上文）：{rolling_ctx}"));
+    }
     let prompt = format!(
         "你是专业的学术文献与漫画图内翻译器。请把下面 JSON 对象中**每一个键**对应的外文（英文 / 日文 / 韩文）全部翻译成自然流畅的{target_name}。\n\
          要求：\n\
          1. 仅返回键为 \"0\"..\"{}\"、值为纯字符串的合法 JSON 对象，不要嵌套对象、不要解释。\n\
          2. 严禁原样复制外文句子或小节标题（例如 Abstract 译为“摘要”、Method Overview 译为“方法概述”、Experimental Results 译为“实验结果”）；即使有轻微 OCR 错拼（如 Submited、Modem、fgures）也按语义正常译成{target_name}。\n\
          3. 仅保留人名、机构名、邮箱、URL/arXiv 编号、变量符号与形如 ⟦0⟧、⟦1⟧ 的占位符原样不动；机器学习语境下 Transformer 保留原文（勿译“变压器”），UI 语境下 Dark Card 译为“深色卡片”。\n\
-         4. 禁止中英夹杂硬译（如“状态-of-the-art”），漫画台词与拟声词译为自然口语。\n\
+         4. 禁止中英夹杂硬译（如“状态-of-the-art”），漫画台词与拟声词译为自然口语。{extras}\n\
          输入：{input_json}",
         chunk.len().saturating_sub(1)
     );
@@ -662,7 +798,8 @@ fn request_indexed_chunk(
         "temperature": 0.1,
         "messages": [{"role": "user", "content": prompt}]
     });
-    let mut req = ureq::post(url)
+    let mut req = http_agent()
+        .post(url)
         .set("Content-Type", "application/json")
         .timeout(std::time::Duration::from_secs(60));
     if !api_key.is_empty() {
@@ -707,7 +844,8 @@ fn retry_echoed_items(
         "temperature": 0.1,
         "messages": [{"role": "user", "content": prompt}]
     });
-    let mut req = ureq::post(url)
+    let mut req = http_agent()
+        .post(url)
         .set("Content-Type", "application/json")
         .timeout(std::time::Duration::from_secs(45));
     if !api_key.is_empty() {
@@ -1205,7 +1343,8 @@ pub fn translate_image_som_blocks(
                                 ]
                             }]
                         });
-                        let mut req = ureq::post(u)
+                        let mut req = http_agent()
+                            .post(u)
                             .set("Content-Type", "application/json")
                             .timeout(std::time::Duration::from_secs(45));
                         if !api_key.is_empty() {

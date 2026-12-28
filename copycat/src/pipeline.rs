@@ -155,6 +155,8 @@ fn run_translate_overlay(
     let cap_ms = t_cap.elapsed().as_millis();
 
     if !is_auto {
+        // 新的一次手动框选视作新阅读会话，清空上一张图的滚动上下文避免串扰
+        ai::clear_rolling_context();
         toast::show("图内识别与翻译中…", true, cx, cy, 15000);
     }
 
@@ -184,6 +186,7 @@ fn run_translate_overlay(
                         right: l.right * inv,
                         bottom: l.bottom * inv,
                         conf: 0.85,
+                        rot: None,
                     })
                     .collect();
                 let rects: Vec<[f32; 4]> = ls.iter().map(|l| [l.left, l.top, l.right, l.bottom]).collect();

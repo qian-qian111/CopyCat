@@ -20,6 +20,7 @@ pub fn cfg_json(c: &Config) -> Value {
         "hotkey_pick": c.hotkey_pick,
         "hotkey_toggle": c.hotkey_toggle,
         "hotkey_translate": c.hotkey_translate,
+        "ocr_rec_lang": c.ocr_rec_lang,
         "engine": c.engine,
         "uia_first": c.uia_first,
         "upscale": ((c.upscale as f64) * 100.0).round() / 100.0,
@@ -28,6 +29,8 @@ pub fn cfg_json(c: &Config) -> Value {
         "translate_model": c.translate_model,
         "auto_translate": c.auto_translate,
         "auto_translate_delay_ms": c.auto_translate_delay_ms,
+        "overlay_font_size": c.overlay_font_size,
+        "context_inject": c.context_inject,
         "ai_api_key": c.ai_api_key,
         "ai_fallback_score": ((c.ai_fallback_score as f64) * 100.0).round() / 100.0,
         "show_toast": c.show_toast,
@@ -55,6 +58,8 @@ pub fn config_payload() -> String {
         "config": cfg_json(&c),
         "defaults": cfg_json(&d),
         "providers": providers,
+        "glossary": config::load_glossary_text(),
+        "korean_ocr_ready": crate::ocr::native::korean_available(),
     })
     .to_string()
 }
@@ -77,6 +82,27 @@ pub fn save_from_cfg(g: &Value) -> Config {
             if !tr.is_empty() {
                 c.hotkey_translate = tr;
             }
+        }
+        if let Some(rl) = s("ocr_rec_lang") {
+            let rl = rl.to_ascii_lowercase();
+            if matches!(rl.as_str(), "auto" | "zh_jp" | "kr") {
+                c.ocr_rec_lang = rl;
+            }
+        }
+        if let Some(fs) = s("overlay_font_size") {
+            let fs = fs.to_ascii_lowercase();
+            if matches!(
+                fs.as_str(),
+                "auto" | "auto-2" | "auto+2" | "11" | "14" | "16" | "19" | "22"
+            ) {
+                c.overlay_font_size = fs;
+            }
+        }
+        if let Some(b) = g.get("context_inject").and_then(|x| x.as_bool()) {
+            c.context_inject = b;
+        }
+        if let Some(gl) = g.get("glossary_text").and_then(|x| x.as_str()) {
+            config::save_glossary_text(gl);
         }
         c.engine = match g.get("engine").and_then(|x| x.as_str()) {
             Some("win") => "win".to_string(),

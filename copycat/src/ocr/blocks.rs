@@ -5,7 +5,7 @@
 //! 并采样每个段落框外缘中位背景色与自适应前景色，实现无 GPU 的原位贴纸覆写。
 
 use crate::capture::Frame;
-use crate::ocr::types::PLine;
+use crate::ocr::types::{LineRot, PLine};
 
 #[derive(Clone, Debug)]
 pub struct TextBlock {
@@ -24,6 +24,8 @@ pub struct TextBlock {
     pub fg_rgb: [u8; 3],
     /// 块内原始 OCR 行的平均高度（物理像素，用于约束译文字号不超过原文排版）
     pub avg_line_h: f32,
+    /// 倾斜行旋转参数（屏幕物理像素坐标；仅 `|angle_deg| >= 5°` 时存在）
+    pub rot: Option<LineRot>,
 }
 
 /// 占位符保护结果：把公式/引用编号/行内代码/URL 替换为惰性 `⟦k⟧`，防止翻译模型误改。
@@ -195,6 +197,7 @@ pub fn build_blocks_from_det_boxes(
             right: b[2],
             bottom: b[3],
             conf: 1.0,
+            rot: None,
         })
         .collect();
     let mut blks = build_blocks(&pseudo, frame, origin_x, origin_y);
@@ -278,11 +281,14 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
 
     let mut vert_lines: Vec<&PLine> = Vec::new();
     let mut horiz_lines: Vec<&PLine> = Vec::new();
+    let mut tilted_lines: Vec<&PLine> = Vec::new();
     for l in lines {
         if l.text.trim().is_empty() {
             continue;
         }
-        if is_vertical_line(l) {
+        if l.rot.is_some_and(|r| r.angle_deg.abs() >= 5.0) {
+            tilted_lines.push(l);
+        } else if is_vertical_line(l) {
             vert_lines.push(l);
         } else {
             horiz_lines.push(l);
@@ -452,7 +458,7 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
 
     let fw = frame.width as f32;
     let fh = frame.height as f32;
-    groups
+    let mut out: Vec<TextBlock> = groups
         .into_iter()
         .map(|g| {
             let lx = (g.left - 2.0).clamp(0.0, fw - 1.0);
@@ -478,9 +484,36 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
                 bg_rgb,
                 fg_rgb,
                 avg_line_h,
+                rot: None,
             }
         })
-        .collect()
+        .collect();
+
+    // 倾斜行独立成块，保留旋转几何参数供覆盖层做旋转渲染（彻底消除 AABB 互压叠字）
+    for l in tilted_lines {
+        let Some(mut r) = l.rot else { continue };
+        let lx = (l.left - 2.0).clamp(0.0, fw - 1.0);
+        let ty = (l.top - 2.0).clamp(0.0, fh - 1.0);
+        let rx = (l.right + 2.0).clamp(lx + 1.0, fw);
+        let by = (l.bottom + 2.0).clamp(ty + 1.0, fh);
+        let bg_rgb = sample_ring_median_bg(frame, lx as i32, ty as i32, rx as i32, by as i32);
+        let fg_rgb = contrast_fg(bg_rgb);
+        r.cx += origin_x as f32;
+        r.cy += origin_y as f32;
+        out.push(TextBlock {
+            left: origin_x + lx.round() as i32,
+            top: origin_y + ty.round() as i32,
+            right: origin_x + rx.round() as i32,
+            bottom: origin_y + by.round() as i32,
+            text: l.text.trim().to_string(),
+            translated: String::new(),
+            bg_rgb,
+            fg_rgb,
+            avg_line_h: r.minor.max(10.0),
+            rot: Some(r),
+        });
+    }
+    out
 }
 
 /// 判断段落是否值得送去翻译（跳过纯邮箱、URL、数字/符号、单字母及已是目标语言的块）。
@@ -636,7 +669,7 @@ mod tests {
     }
 
     fn mk_line(text: &str, l: f32, t: f32, r: f32, b: f32) -> PLine {
-        PLine { text: text.into(), left: l, top: t, right: r, bottom: b, conf: 0.96 }
+        PLine { text: text.into(), left: l, top: t, right: r, bottom: b, conf: 0.96, rot: None }
     }
 
     #[test]

@@ -252,6 +252,14 @@
               <input type="text" id="hotkey_translate" placeholder="Alt+T">
             </div>
             <div class="field">
+              <label>识别语言包 <span class="hint" id="krOcrHint">（PP-OCRv5 本地）</span></label>
+              <select id="ocr_rec_lang">
+                <option value="auto">自动（中/英/日 + 低召回切韩文）</option>
+                <option value="zh_jp">中 / 英 / 日（内置 18,383 字）</option>
+                <option value="kr">韩文（本地 PP-OCRv5 韩语模型）</option>
+              </select>
+            </div>
+            <div class="field">
               <label>后处理场景</label>
               <select id="post_mode">
                 <option value="general">通用（保守，默认）</option>
@@ -333,6 +341,30 @@
             <div class="field">
               <label>自动翻译防抖等待 <span class="hint">（毫秒，400~3000）</span></label>
               <input type="number" id="auto_translate_delay_ms" step="100" min="400" max="3000" style="width:120px">
+            </div>
+            <div class="field">
+              <label>覆盖译文字号 <span class="hint">（胶囊上也可点字号实时切换）</span></label>
+              <select id="overlay_font_size">
+                <option value="auto">自动（整页均衡 · 推荐）</option>
+                <option value="auto-2">自动 · 偏小 (-2px)</option>
+                <option value="auto+2">自动 · 偏大 (+2px)</option>
+                <option value="11">紧凑 11px</option>
+                <option value="14">标准 14px</option>
+                <option value="16">舒适 16px</option>
+                <option value="19">大号 19px</option>
+                <option value="22">特大 22px</option>
+              </select>
+            </div>
+            <div class="row" style="border-top:none;padding:4px 0 0 0">
+              <div>
+                <div class="row-title">上下文与术语表注入</div>
+                <div class="row-desc">仅注入 ≤160 字上文摘要与下方术语表（约 +120~180 Token，显著稳住专有名词）。</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="context_inject"><span class="slider"></span></label>
+            </div>
+            <div class="field" style="grid-column: 1 / -1">
+              <label>自定义术语表 <span class="hint">（glossary.txt，每行「原文=译文」或单独写保留词，如 Transformer=Transformer）</span></label>
+              <textarea id="glossary_text" rows="3" placeholder="# 示例（# 开头为注释）&#10;Transformer=Transformer&#10;CopyCat=CopyCat" style="width:100%;font-family:Consolas,monospace;font-size:12px;resize:vertical"></textarea>
             </div>
             <div class="row" style="border-top:none;padding:4px 0 0 0">
               <div>

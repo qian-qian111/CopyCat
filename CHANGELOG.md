@@ -4,6 +4,33 @@
 
 ---
 
+## [v1.3.1] - 2026-12-28（本地已验证 · 未推送）
+- **核心升级**：
+  - **韩文 + 日文全本地 OCR**（`ocr/native/mod.rs` / `core/config.rs` / `package.py`）：
+    - 随包集成 `korean_PP-OCRv5_mobile_rec.onnx`（`12.78 MiB`）+ `ppocrv5_korean_dict.txt`（完整覆盖 **11,172** 个现代韩文音节），与内置中/英/日模型共享同一 `det` 会话并按需懒加载（日常零额外启动耗时）；
+    - 新增 `ocr_rec_lang`（`auto` 默认 / `zh_jp` / `kr`）：`auto` 模式下中/英/日识别高丢弃率时零重复检测复用 crops 自动切韩文识别重试；实测韩漫 `kr_manhwa` 识别由 `3→8` 行（`hangul=51, drop=0`，`451ms`），**彻底消除 `glm-4v-flash` 编造台词幻觉**；
+    - 实测核验内置 18,383 字库已完整覆盖日文平/片假名与新字体常用汉字（探针零缺失）。
+  - **速度优化（#5）**（`ocr/ai.rs`）：
+    - 复用全局 `ureq::Agent` HTTP/TLS 连接池（免除分片与滚停重复握手）；
+    - 分片升至 `CHUNK_SIZE=8`、`MAX_WORKERS=3`；LRU 内存缓存扩至 `1024` 条；
+    - 实测双栏论文 `paper_2col` API 耗时由 `5.38s → 3.70s`（**-31%**）。
+  - **低成本术语表 + 滚动短上下文注入**（`core/config.rs` / `ocr/ai.rs` / `pipeline.rs` / `ui/settings.rs`）：
+    - 新增 `context_inject`（默认开启）与 `glossary.txt`（设置页可直接编辑，每行 `原文=译文` 或保留词，最多 40 条）；
+    - 仅在连续阅读时注入 `≤160` 字最近译文短摘要（5 分钟空闲或 `Esc`/撤防/新手动框选即清空），每批仅多约 `+120~180 Token`；`cache_key` 纳入术语表哈希防脏缓存。
+  - **倾斜文字旋转渲染防叠字（#4）**（`ocr/types.rs` / `ocr/blocks.rs` / `ocr/native/mod.rs` / `ui/translate_overlay.rs`）：
+    - 透传 `LineRot` 几何参数，倾角 `≥ 5°` 的行独立绘制水平本地圆角卡片并用双线性逆仿射旋转合成，彻底修复 `-9°` 旋转模糊图叠字问题。
+  - **整页均衡字号系统 + 胶囊实时切换**（`ui/translate_overlay.rs` / `ui/assets/main.{html,js}`）：
+    - 新增 `overlay_font_size`：`auto`（两阶段 **60% 上中位数** 整页均衡，参照 `BallonsTranslator`）、`auto-2`/`auto+2` 相对微调及 `11 / 14 / 16 / 19 / 22px` 自选型号（局部窄框仍自动微缩防截断，绝不打 `...`）；
+    - 控制胶囊升级为 5 键（`看原文 | 穿透 | 钉住 | 字号 | ×`），点第 4 键实时循环切换并**零 API 重绘**。
+- **未添加离线翻译模型**；未启用重型气泡轮廓检测（#1）。
+- **验证（全部通过 · 0 警告）**：`copycat` **`69/69`** + `launcher`/`installer` **`4+4`** + `node --check main.js` + **`20/20` OCR 回归（`2.79s drop=0`）** + **`24/24` E2E**（含胶囊字号实时切换）+ 5 场景实机验收（韩漫零幻觉 6/6、`-9°` 旋转模糊图零叠字 5/5、日漫 6/6、双栏论文字号四档切换、11px 术语表锁定 `深度Transformer`/`CopyCat`）。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`b9b44f5855bdaaf44fce93ced4dcfa481f60a9eca9047c6643ccbc8aaccb5d7c`（`37.17 MiB`）
+  - `CopyCat-Setup.exe`：`4dc559e970371d5dbce328f55e0fcf7a716d4b39eafe65961e83d463d0accedd`（`37.21 MiB`）
+  - Payload `CCPAYL2`：`3e394aedf01bf5ce3f5c8bb458879bb1cd6a18a740f40983637b6744c6ddc236`
+
+---
+
 ## [v1.3.0] - 2026-12-28（本地已验证 · 未推送）
 - **新增 / 优化**：
   - **日漫竖排气泡与多语种直译**（`ocr/types.rs` / `ocr/native/mod.rs` / `ocr/blocks.rs`）：
