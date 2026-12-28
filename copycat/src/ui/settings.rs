@@ -34,6 +34,7 @@ pub fn cfg_json(c: &Config) -> Value {
         // 只写不读：不把解密后的明文 API Key 下发给 WebView JS
         "ai_api_key_set": !c.ai_api_key.trim().is_empty(),
         "allow_insecure_http": c.allow_insecure_http,
+        "auto_check_update": c.auto_check_update,
         "ai_fallback_score": ((c.ai_fallback_score as f64) * 100.0).round() / 100.0,
         "show_toast": c.show_toast,
         "merge_lines": c.merge_lines,
@@ -66,6 +67,7 @@ pub fn config_payload() -> String {
         "default_ocr_prompt": ai::DEFAULT_OCR_PROMPT,
         "default_translate_prompt": ai::DEFAULT_TRANSLATE_PROMPT,
         "korean_ocr_ready": crate::ocr::native::korean_available(),
+        "app_version": crate::core::update::CURRENT_VERSION,
     })
     .to_string()
 }
@@ -160,6 +162,9 @@ pub fn save_from_cfg(g: &Value) -> Config {
         }
         if let Some(b) = g.get("allow_insecure_http").and_then(|x| x.as_bool()) {
             c.allow_insecure_http = b;
+        }
+        if let Some(b) = g.get("auto_check_update").and_then(|x| x.as_bool()) {
+            c.auto_check_update = b;
         }
         if let Some(f) = g.get("ai_fallback_score").and_then(|x| x.as_f64()) {
             c.ai_fallback_score = (f as f32).clamp(0.0, 1.0);
@@ -259,6 +264,48 @@ pub fn fetch_models(hwnd: HWND, base_url: String, api_key: String, allow_insecur
                 "message": format!("拉取失败：{e}（可使用内置常用模型）"),
             })
             .to_string(),
+        };
+        unsafe { post_result(HWND(h_val as *mut _), payload) };
+    });
+}
+
+/// 后台线程检查 GitHub Releases 最新版本，完成后回传至设置页。
+pub fn check_update(hwnd: HWND) {
+    let h_val = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let payload = match crate::core::update::check_latest() {
+            Ok(info) => {
+                crate::core::log::log(&format!(
+                    "update check: current=v{} latest={} has_update={}",
+                    info.current_version, info.latest_tag, info.has_update
+                ));
+                let msg = if info.has_update {
+                    format!("发现新版本 {}（当前 v{}）", info.latest_tag, info.current_version)
+                } else {
+                    format!("✓ 当前已是最新版本 v{}", info.current_version)
+                };
+                json!({
+                    "kind": "update",
+                    "ok": true,
+                    "has_update": info.has_update,
+                    "latest_tag": info.latest_tag,
+                    "published_at": info.published_at,
+                    "html_url": info.html_url,
+                    "notes_preview": info.notes_preview,
+                    "message": msg,
+                })
+                .to_string()
+            }
+            Err(e) => {
+                crate::core::log::log(&format!("update check failed: {e}"));
+                json!({
+                    "kind": "update",
+                    "ok": false,
+                    "has_update": false,
+                    "message": format!("✕ 检查更新失败：{e}"),
+                })
+                .to_string()
+            }
         };
         unsafe { post_result(HWND(h_val as *mut _), payload) };
     });

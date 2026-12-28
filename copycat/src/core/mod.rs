@@ -7,5 +7,6 @@ pub mod diag;
 pub mod history;
 pub mod log;
 pub mod secret;
+pub mod update;
 pub mod util;
 pub mod winutil;

@@ -412,6 +412,23 @@
             <div class="row"><div><div class="row-title">历史保留条数</div><div class="row-desc">1 ~ 50</div></div><input type="number" id="history_limit" min="1" max="50" style="width:84px"></div>
           </div>
         </section>
+
+        <section class="card">
+          <div class="card-head"><h2>版本与更新</h2><span class="muted" id="appVersionBadge">当前版本 v—</span></div>
+          <div class="row" style="border-top:none;padding:2px 0 8px 0">
+            <div>
+              <div class="row-title">启动时自动检查更新</div>
+              <div class="row-desc">默认关闭以保持纯离线启动；开启后仅在发现新版本时轻提示。</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="auto_check_update"><span class="slider"></span></label>
+          </div>
+          <div class="row-inline" style="margin-top:6px">
+            <button class="btn small primary" id="checkUpdateBtn" type="button">检查更新</button>
+            <button class="btn small" id="openReleaseBtn" type="button">打开 Releases</button>
+          </div>
+          <div class="status" id="updateStatus" style="margin-top:8px">点击「检查更新」查看官方 GitHub Releases 是否有新版本。</div>
+          <div class="hint" id="updateNotes" style="margin-top:6px;white-space:pre-wrap" hidden></div>
+        </section>
       </div>
     </div>
 

@@ -4,7 +4,22 @@
 
 ---
 
-## [v1.3.3] - 2026-12-28（修订版 · GitHub Latest）
+## [v1.3.4] - 2026-12-28（GitHub Latest）
+- **新增：内置「检查更新」功能**（`core/update.rs` / `core/config.rs` / `ui/tray.rs` / `app.rs` / `ui/settings.rs` / `ui/ipc.rs` / `ui/assets/main.{html,js}`）：
+  - **双入口一键检查**：托盘右键新增 `↻ 检查更新`；设置页底部新增「版本与更新」卡片（动态显示当前版本号、`检查更新`、`打开 Releases` / `前往下载 vX.Y.Z`、纯文本更新摘要）。
+  - **可选启动静默检查**：新增 `auto_check_update`（默认 `false`，保持纯离线启动；开启后仅在发现新版时轻提示）。
+  - **双通道防限流**：优先调用 GitHub Releases REST API 获取完整摘要；遇共享代理 IP `403 / 429` 限流时自动切换 `releases/latest` 的 `302` 跳转通道解析 `Location` 最新 Tag（零 API 限流）。
+  - **安全原则**：严格校验语义化版本号与官方 HTTPS 白名单 `https://github.com/qian-qian111/CopyCat/releases`，仅由系统默认浏览器打开官方下载页，不静默下载执行未签名二进制；WebView2 CSP 保持 `connect-src 'none'`。
+- **文档与版本同步**：同步 `README.md`、`copycat/dist/使用说明.md`、`copycat/Cargo.toml`、`launcher/Cargo.toml`、3 个 `.rc` 文件及双方 `Cargo.lock` 至 **`1.3.4`**。
+- **验证（全部通过 · 0 警告）**：`copycat` **`76/76`** + `launcher`/`installer` **`4+4`**（双仓 `--locked` 通过）+ CI 一致性校验 + `node --check main.js` + `deps-manifest.json` 7/7 + **`20/20` OCR 回归（`--release`，`3.30s`，全部 `drop=0`）** + **`24/24` E2E** + **`8/8` Mock 拒识/拒译** + 设置页新卡片实拍与真实 GitHub `302` 跳转验证 + PE `VERSIONINFO=1.3.4` 核验。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`f2fdcfaa7baacb0ef8c2e8997543f661045984d3a5dbfe827d990118bbd0706c`（`37.20 MiB`）
+  - `CopyCat-Setup.exe`：`fcfb849d0df35cf9ddbe388ce90b5096f04846b79aa38f0082f4153e19b8337a`（`37.24 MiB`）
+  - Payload `CCPAYL2`：`72488a5f34b3a5071dd80666b015d9bd81e31de6ffba1d1d47bd3cb6c23851a5`
+
+---
+
+## [v1.3.3] - 2026-12-28（修订版 · GitHub 历史）
 - **隐私与稳定性修复**：
   - **诊断包完整脱敏**（`core/diag.rs` / `core/log.rs`）：
     - `redact_text_log()` 除原有的 `uia:` / `raw:` / `paddle:` / `ai:` 外，新增脱敏 `translate sample:`、`som[i] src=... -> zh=...`（兼容无时间戳行，避免 `som[i]` 中 `]` 误切前缀）、`translate refusal text skipped` 及 `ai failed: AI 拒识:` 后的模型输出片段，仅保留字数与定位信息；

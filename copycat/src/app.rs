@@ -236,6 +236,56 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         tray::ID_MAINWIN => mainwin::open(hwnd),
         tray::ID_SETTINGS => mainwin::open_settings(hwnd),
         tray::ID_RELOAD => reload_config(hwnd),
+        tray::ID_CHECK_UPDATE => {
+            std::thread::spawn(|| {
+                let (x, y) = hook::cursor_pos();
+                match crate::core::update::check_latest() {
+                    Ok(info) if info.has_update => {
+                        let notes = if info.notes_preview.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n\n更新摘要：\n{}", info.notes_preview)
+                        };
+                        let text = format!(
+                            "发现新版本：{}\n当前版本：v{}{}\n\n是否用浏览器打开官方下载页？",
+                            info.latest_tag, info.current_version, notes
+                        );
+                        let t = wide("CopyCat 检查更新");
+                        let b = wide(&text);
+                        let ans = unsafe {
+                            MessageBoxW(
+                                None,
+                                PCWSTR(b.as_ptr()),
+                                PCWSTR(t.as_ptr()),
+                                MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST,
+                            )
+                        };
+                        if ans == IDYES {
+                            if let Err(e) = crate::core::update::open_release_page(&info.html_url) {
+                                tray::message_box("CopyCat 检查更新", &format!("打开下载页失败：{e}"));
+                            }
+                        }
+                    }
+                    Ok(info) => {
+                        log::log(&format!(
+                            "update check: up to date (current=v{}, latest={})",
+                            info.current_version, info.latest_tag
+                        ));
+                        toast::show(
+                            &format!("✓ 当前已是最新版本 v{}", info.current_version),
+                            true,
+                            x,
+                            y,
+                            2200,
+                        );
+                    }
+                    Err(e) => {
+                        log::log(&format!("update check failed: {e}"));
+                        tray::message_box("CopyCat 检查更新", &format!("检查更新失败：{e}"));
+                    }
+                }
+            });
+        }
         tray::ID_ABOUT => {
             let langs = winocr::available_languages();
             let c = config::current();
@@ -529,6 +579,30 @@ pub fn run() {
                 y,
                 2600,
             );
+        }
+
+        if c.auto_check_update {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                match crate::core::update::check_latest() {
+                    Ok(info) if info.has_update => {
+                        log::log(&format!(
+                            "auto update check: new release {} (current=v{})",
+                            info.latest_tag, info.current_version
+                        ));
+                        let (x, y) = hook::cursor_pos();
+                        toast::show(
+                            &format!("发现新版本 {} · 右键托盘或打开设置更新", info.latest_tag),
+                            true,
+                            x,
+                            y,
+                            3600,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::log(&format!("auto update check skipped: {e}")),
+                }
+            });
         }
 
         let mut msg = MSG::default();

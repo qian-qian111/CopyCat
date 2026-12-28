@@ -25,6 +25,7 @@ pub const ID_MAINWIN: usize = 1009;
 pub const ID_TRANSLATE_PICK: usize = 1010;
 pub const ID_TRANSLATE_CLOSE: usize = 1011;
 pub const ID_AUTO_TRANSLATE: usize = 1012;
+pub const ID_CHECK_UPDATE: usize = 1013;
 
 static mut NID: Option<NOTIFYICONDATAW> = None;
 
@@ -202,6 +203,12 @@ pub fn popup_menu(hwnd: HWND, paused: bool, auto_translate: bool) -> Option<usiz
             PCWSTR(wide("↻ 重新加载配置").as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_CHECK_UPDATE,
+            PCWSTR(wide("↻ 检查更新").as_ptr()),
+        );
         let _ = AppendMenuW(
             menu,
             MF_STRING,

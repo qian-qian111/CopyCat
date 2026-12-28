@@ -288,6 +288,14 @@ pub unsafe fn handle_message(hwnd: HWND, msg: &str) {
             }
         }
         "open_log_folder" => reveal_in_explorer(&log::path()),
+        "check_update" => settings::check_update(hwnd),
+        "open_release_url" => {
+            let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+            if let Err(e) = crate::core::update::open_release_page(url) {
+                let (x, y) = hook::cursor_pos();
+                toast::show(&format!("✕ {e}"), false, x, y, 2200);
+            }
+        }
         "copy_history" => {
             if let Some(i) = v.get("index").and_then(|x| x.as_u64()) {
                 let items = history::list();

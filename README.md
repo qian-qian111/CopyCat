@@ -33,8 +33,9 @@
 - **WebView2 沙箱收紧**：启用严格 **CSP**（`default-src 'none'; connect-src 'none'; ...`）、禁用开发者工具/右键菜单/错误页、拦截所有外部导航与弹窗。
 - **诊断包全路径脱敏**：导出诊断 ZIP 时统一脱敏 `uia:` / `raw:` / `paddle:` / `ai:` / `translate sample:` / `som[i]` / 拒译与 `AI 拒识:` 文本、无时间戳续行以及 URL 参数 / Bearer / `sk-...` 密钥；`log::log()` 强制单行写入防换行绕过。
 
-### 5. Win11 Fluent 工作台
+### 5. Win11 Fluent 工作台与检查更新
 - 无边框 WebView2 界面（浅色 / 深色 / 跟随系统）、可折叠参数抽屉、连取拼接、历史搜索 / 安全 UTF-8 导入导出、预览编辑（`Ctrl+Enter` 复制）、一键中英翻译、日志轮转与脱敏诊断包导出。
+- **内置检查更新**：托盘右键 `↻ 检查更新` 与设置页「版本与更新」卡片均可一键检查新版（优先 GitHub Releases API，遇 `403 / 429` 限流自动切 `releases/latest` `302` 跳转通道）；默认不自动联网，可按需开启「启动时自动检查更新」；仅校验官方 HTTPS 白名单后用默认浏览器打开，绝不静默下载执行未签名二进制。
 
 ---
 
@@ -98,7 +99,7 @@ CopyCat/
 │   └── src/
 │       ├── main.rs / app.rs / pipeline.rs
 │       ├── capture/            # BitBlt / PrintWindow 抓屏、指纹与框选遮罩
-│       ├── core/               # 配置、DPAPI、剪贴板、历史、单行日志、诊断脱敏导出、自启
+│       ├── core/               # 配置、DPAPI、剪贴板、历史、单行日志、诊断脱敏导出、检查更新、自启
 │       ├── input/              # 低级钩子、Raw Input 双通道滚轮、全局热键
 │       ├── ocr/
 │       │   ├── native/         # PP-OCRv5（中/英/日 + 韩文懒加载）离线引擎
@@ -135,7 +136,7 @@ cd ..\launcher && cargo test
 # 2. 编译 Release 并打包（自动校验 deps-manifest.json 并输出 SHA256SUMS.txt）
 cd ..\copycat && cargo build --release
 cd ..\launcher && cargo build --release
-cd ..\copycat && python package.py --version v1.3.3
+cd ..\copycat && python package.py --version v1.3.4
 ```
 
 ---

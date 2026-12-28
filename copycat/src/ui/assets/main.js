@@ -402,6 +402,7 @@
   let DEFAULT_TRANSLATE_PROMPT = '';
   let KEY_SET = false;
   let keyCleared = false;
+  let latestReleaseUrl = '';
   let fetching = false;
   let engine = 'paddle';
 
@@ -486,6 +487,13 @@
     $('ai_api_key').placeholder = KEY_SET ? '已加密保存（留空保持不变）' : '留空则不启用 AI';
     if ($('clearKeyBtn')) $('clearKeyBtn').hidden = !KEY_SET;
     $('allow_insecure_http').checked = !!c.allow_insecure_http;
+    $('auto_check_update').checked = !!c.auto_check_update;
+    if ($('appVersionBadge')) $('appVersionBadge').textContent = '当前版本 v' + (payload.app_version || '—');
+    latestReleaseUrl = '';
+    if ($('checkUpdateBtn')) { $('checkUpdateBtn').disabled = false; $('checkUpdateBtn').textContent = '检查更新'; }
+    if ($('openReleaseBtn')) $('openReleaseBtn').textContent = '打开 Releases';
+    if ($('updateStatus')) { $('updateStatus').textContent = '点击「检查更新」查看官方 GitHub Releases 是否有新版本。'; $('updateStatus').className = 'status'; }
+    if ($('updateNotes')) { $('updateNotes').textContent = ''; $('updateNotes').hidden = true; }
     $('ai_model').value = c.ai_model || '';
     $('translate_model').value = c.translate_model || '';
     $('auto_translate').checked = !!c.auto_translate;
@@ -540,6 +548,24 @@
       $('testBtn').disabled = false;
       $('testBtn').textContent = '测试连接';
       setStatus(res.message || '', !!res.ok);
+    } else if (res.kind === 'update') {
+      $('checkUpdateBtn').disabled = false;
+      $('checkUpdateBtn').textContent = '检查更新';
+      const st = $('updateStatus');
+      st.textContent = res.message || '';
+      st.className = 'status' + (res.ok ? ' ai-ok' : ' ai-error');
+      const notes = $('updateNotes');
+      if (res.ok && res.has_update) {
+        latestReleaseUrl = res.html_url || '';
+        $('openReleaseBtn').textContent = '前往下载 ' + (res.latest_tag || '');
+        const detail = (res.published_at ? ('发布日期：' + res.published_at + '\n') : '') + (res.notes_preview || '');
+        if (detail.trim()) { notes.textContent = detail.trim(); notes.hidden = false; }
+      } else {
+        latestReleaseUrl = '';
+        $('openReleaseBtn').textContent = '打开 Releases';
+        notes.textContent = '';
+        notes.hidden = true;
+      }
     }
   };
 
@@ -601,6 +627,17 @@
     });
   });
 
+  $('checkUpdateBtn').addEventListener('click', () => {
+    $('checkUpdateBtn').disabled = true;
+    $('checkUpdateBtn').textContent = '检查中…';
+    $('updateStatus').textContent = '正在连接 GitHub Releases…';
+    $('updateStatus').className = 'status';
+    send({cmd: 'check_update'});
+  });
+  $('openReleaseBtn').addEventListener('click', () => {
+    send({cmd: 'open_release_url', url: latestReleaseUrl});
+  });
+
   $('resetOcrPromptBtn').addEventListener('click', () => {
     $('ocr_prompt').value = DEFAULT_OCR_PROMPT;
     setStatus('已重置 AI 识图提示词为默认版本（点「保存并应用」生效）。', null);
@@ -633,6 +670,7 @@
       ai_api_key: $('ai_api_key').value.trim(),
       ai_api_key_clear: keyCleared,
       allow_insecure_http: $('allow_insecure_http').checked,
+      auto_check_update: $('auto_check_update').checked,
       ai_model: $('ai_model').value.trim(),
       translate_model: $('translate_model').value.trim(),
       auto_translate: $('auto_translate').checked,
@@ -686,6 +724,7 @@
     $('ai_base_url').value = DEFAULTS.ai_base_url;
     $('ai_api_key').value = '';
     $('allow_insecure_http').checked = false;
+    $('auto_check_update').checked = false;
     $('ai_model').value = DEFAULTS.ai_model;
     $('translate_model').value = DEFAULTS.translate_model || '';
     $('ai_fallback_score').value = DEFAULTS.ai_fallback_score;
