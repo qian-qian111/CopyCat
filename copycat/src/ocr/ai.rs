@@ -368,7 +368,7 @@ pub fn available(cfg: &crate::core::config::Config) -> bool {
     !cfg.ai_api_key.trim().is_empty() && !cfg.ai_base_url.trim().is_empty()
 }
 
-/// 本地 OpenAI 兼容服务（如 Ollama / LM Studio）允许不填 API Key。
+/// 本地 OpenAI 兼容服务（如 Ollama / LM Studio）允许不填 API Key 及使用明文 HTTP。
 pub fn is_local_endpoint(base_url: &str) -> bool {
     let b = base_url.trim().to_ascii_lowercase();
     let host = b
@@ -377,8 +377,52 @@ pub fn is_local_endpoint(base_url: &str) -> bool {
         .split('/')
         .next()
         .unwrap_or("");
-    let host_no_port = host.split(':').next().unwrap_or(host);
+    let host_no_port = if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .unwrap_or(host)
+            .trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
     matches!(host_no_port, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// 提取规范化 `scheme://host[:port]`（用于判断是否同一源，避免切换 URL 后误把旧 Key 发给新主机）。
+pub fn endpoint_origin(base_url: &str) -> String {
+    let b = base_url.trim().to_ascii_lowercase();
+    let (scheme, rest) = if let Some(r) = b.strip_prefix("https://") {
+        ("https://", r)
+    } else if let Some(r) = b.strip_prefix("http://") {
+        ("http://", r)
+    } else {
+        return String::new();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        String::new()
+    } else {
+        format!("{scheme}{authority}")
+    }
+}
+
+/// 校验传输协议：HTTPS 与本机回环始终允许；非本机明文 HTTP 需用户显式开启 `allow_insecure_http`。
+pub fn validate_base_url(base_url: &str, allow_insecure_http: bool) -> Result<(), String> {
+    let b = base_url.trim();
+    if b.is_empty() {
+        return Err("接口地址为空".into());
+    }
+    let low = b.to_ascii_lowercase();
+    if low.starts_with("https://") {
+        return Ok(());
+    }
+    if low.starts_with("http://") {
+        if is_local_endpoint(b) || allow_insecure_http {
+            return Ok(());
+        }
+        return Err("非本机接口禁止明文 HTTP（会明文传输 Key 与截图）；请改用 https://，或在设置中显式开启「允许非本机明文 HTTP」".into());
+    }
+    Err("接口地址必须以 https:// 或 http:// 开头".into())
 }
 
 /// 翻译接口是否可用（云端需 API Key；本地 Ollama 等免 Key）。
@@ -466,11 +510,13 @@ pub fn merge_models(presets: &[String], fetched: &[String]) -> Vec<String> {
 }
 
 /// 拉取接口支持的模型列表（OpenAI 兼容的 GET /models）。
-pub fn list_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+pub fn list_models(
+    base_url: &str,
+    api_key: &str,
+    allow_insecure_http: bool,
+) -> Result<Vec<String>, String> {
+    validate_base_url(base_url, allow_insecure_http)?;
     let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("接口地址为空".into());
-    }
     let url = format!("{base}/models");
     let mut req = ureq::get(&url).timeout(std::time::Duration::from_secs(12));
     if !api_key.trim().is_empty() {
@@ -510,11 +556,14 @@ pub fn list_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String>
 }
 
 /// 测试连接：发一条极小的文本请求，验证地址 / Key / 模型是否可用。
-pub fn test_connection(base_url: &str, api_key: &str, model: &str) -> Result<String, String> {
+pub fn test_connection(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    allow_insecure_http: bool,
+) -> Result<String, String> {
+    validate_base_url(base_url, allow_insecure_http)?;
     let base = base_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("接口地址为空".into());
-    }
     if model.trim().is_empty() {
         return Err("模型名为空".into());
     }
@@ -558,6 +607,7 @@ pub fn translate_text(
     if !translate_available(cfg) {
         return Err("未配置 AI：请先在「设置」里填写接口地址和 API Key（或本地 Ollama）".into());
     }
+    validate_base_url(&cfg.ai_base_url, cfg.allow_insecure_http)?;
     let model = effective_translate_model(cfg);
     let base = cfg.ai_base_url.trim().trim_end_matches('/');
     let url = format!("{base}/chat/completions");
@@ -621,6 +671,7 @@ pub fn translate_blocks_with_stats(
     if !translate_available(cfg) {
         return Err("未配置翻译接口（在设置里填 API Key 或改用本地 Ollama）".into());
     }
+    validate_base_url(&cfg.ai_base_url, cfg.allow_insecure_http)?;
 
     let base = cfg.ai_base_url.trim().trim_end_matches('/');
     let (gloss_str, gloss_n, gloss_hash) = glossary_prompt_and_tag(cfg.context_inject);
@@ -1504,6 +1555,7 @@ pub fn translate_image_som_blocks(
     if !available(cfg) && !is_local_endpoint(&cfg.ai_base_url) {
         return Err("未配置视觉大模型 API Key".into());
     }
+    validate_base_url(&cfg.ai_base_url, cfg.allow_insecure_http)?;
     let url = format!("{}/chat/completions", cfg.ai_base_url.trim().trim_end_matches('/'));
     let model = cfg.ai_model.trim();
     let weak_hangul_model = model.to_ascii_lowercase().contains("glm-4v-flash");
@@ -1642,6 +1694,7 @@ pub fn recognize(
     frame: &crate::capture::Frame,
     cfg: &crate::core::config::Config,
 ) -> Result<String, String> {
+    validate_base_url(&cfg.ai_base_url, cfg.allow_insecure_http)?;
     let data_url = encode_data_url(frame)?;
     let url = format!("{}/chat/completions", cfg.ai_base_url.trim_end_matches('/'));
     let ocr_prompt = effective_ocr_prompt();
@@ -1901,5 +1954,24 @@ mod tests {
         assert!(is_ocr_refusal_response("抱歉，我无法识别该图片中的内容。"));
         assert!(is_ocr_refusal_response("I cannot transcribe this image."));
         assert!(!is_ocr_refusal_response("这是一段包含很多文字的正常识别结果。"));
+    }
+
+    #[test]
+    fn base_url_policy_protects_remote_http_and_allows_loopback() {
+        assert!(is_local_endpoint("http://localhost:11434/v1"));
+        assert!(is_local_endpoint("http://127.0.0.1:8080/v1"));
+        assert!(is_local_endpoint("http://[::1]:11434/v1"));
+        assert!(!is_local_endpoint("http://192.168.1.20:11434/v1"));
+        assert!(validate_base_url("https://api.example.com/v1", false).is_ok());
+        assert!(validate_base_url("http://127.0.0.1:11434/v1", false).is_ok());
+        assert!(validate_base_url("http://[::1]:11434/v1", false).is_ok());
+        assert!(validate_base_url("http://192.168.1.20:11434/v1", false).is_err());
+        assert!(validate_base_url("http://192.168.1.20:11434/v1", true).is_ok());
+        assert!(validate_base_url("ftp://example.com/v1", true).is_err());
+        assert_eq!(
+            endpoint_origin("https://API.Example.com:443/v1/chat"),
+            "https://api.example.com:443"
+        );
+        assert_eq!(endpoint_origin("http://[::1]:11434/v1"), "http://[::1]:11434");
     }
 }

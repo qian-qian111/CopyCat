@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  windows-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify version consistency across Cargo.toml and .rc files
+        shell: pwsh
+        run: |
+          $cVer = (Select-String -Path copycat/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $lVer = (Select-String -Path launcher/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($cVer -ne $lVer) { throw "Version mismatch: copycat=$cVer launcher=$lVer" }
+          $comma = $cVer.Replace('.', ',') + ',0'
+          foreach ($rc in "copycat/res/app.rc","launcher/res/installer.rc","launcher/res/launcher.rc") {
+            $txt = Get-Content $rc -Raw
+            if ($txt -notmatch "FILEVERSION $comma") { throw "$rc missing FILEVERSION $comma" }
+            if ($txt -notmatch "VALUE `"ProductVersion`", `"$cVer`"") { throw "$rc missing ProductVersion $cVer" }
+          }
+          Write-Host "All versions consistent: $cVer"
+
+      - name: Check frontend JS syntax
+        run: node --check copycat/src/ui/assets/main.js
+
+      - name: Validate deps-manifest.json syntax
+        shell: pwsh
+        run: |
+          $m = Get-Content copycat/deps-manifest.json -Raw | ConvertFrom-Json
+          if ($m.files.Count -lt 5) { throw "Unexpected deps-manifest.json entry count" }
+          Write-Host "deps-manifest.json valid ($($m.files.Count) entries)"
+
+      - name: Test copycat (unit tests)
+        working-directory: copycat
+        run: cargo test --locked
+
+      - name: Test launcher and installer (unit tests)
+        working-directory: launcher
+        run: cargo test --locked

@@ -12,6 +12,7 @@ import datetime
 import gzip
 import hashlib
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -32,6 +33,30 @@ DOC_MD = os.path.join(DIST, "使用说明.md")
 DESKTOP = os.path.join(os.path.expanduser("~"), "Desktop")
 
 MAGIC_V2 = b"CCPAYL2\x00"
+
+
+def verify_deps_manifest():
+    mp = os.path.join(ROOT, "deps-manifest.json")
+    if not os.path.isfile(mp):
+        print("Warning      : deps-manifest.json not found, skipping external binary verification")
+        return
+    with open(mp, "r", encoding="utf-8") as rf:
+        manifest = json.load(rf)
+    for entry in manifest.get("files", []):
+        p = os.path.join(ROOT, entry["path"].replace("/", os.sep))
+        if not os.path.isfile(p):
+            if entry.get("required", True):
+                raise FileNotFoundError(f"Missing required dependency: {p}")
+            continue
+        actual_size = os.path.getsize(p)
+        actual_sha = sha256_file(p)
+        if actual_size != entry["size"] or actual_sha != entry["sha256"].lower():
+            raise RuntimeError(
+                f"Dependency integrity mismatch for {entry['path']}: "
+                f"got size={actual_size} sha256={actual_sha}, "
+                f"expected size={entry['size']} sha256={entry['sha256']}"
+            )
+    print(f"Deps verified: {len(manifest.get('files', []))} entries matched deps-manifest.json")
 
 
 def build_payload():
@@ -148,6 +173,7 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(DIST, exist_ok=True)
+    verify_deps_manifest()
     shutil.copy2(COPYCAT_EXE, os.path.join(DIST, "CopyCat.exe"))
 
     payload, raw_size, sha, files = build_payload()
@@ -164,6 +190,13 @@ def main():
     s_sz = write_sfx(INSTALLER_EXE, setup_out, payload, raw_size, sha)
     print(f"Portable exe : {p_sz:,} bytes ({p_sz / 1024 / 1024:.2f} MiB) -> {portable_en}")
     print(f"Setup exe    : {s_sz:,} bytes ({s_sz / 1024 / 1024:.2f} MiB) -> {setup_out}")
+
+    sums_path = os.path.join(DIST, "SHA256SUMS.txt")
+    with open(sums_path, "w", encoding="utf-8") as wf:
+        wf.write(f"{sha256_file(portable_en)}  CopyCat-Portable.exe\n")
+        wf.write(f"{sha256_file(setup_out)}  CopyCat-Setup.exe\n")
+        wf.write(f"{sha.hex()}  payload (CCPAYL2)\n")
+    print(f"Checksums    : {sums_path}")
 
     if args.version:
         archive_version(args.version, portable_en, setup_out, sha.hex(), args.summary)

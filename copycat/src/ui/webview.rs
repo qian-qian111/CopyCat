@@ -11,6 +11,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     WebMessageReceivedEventHandler,
 };
 use windows::core::PCWSTR;
@@ -107,7 +108,37 @@ pub unsafe fn create(parent: HWND, html: &str) -> Result<WebView, String> {
         let _ = settings.SetIsStatusBarEnabled(false);
         let _ = settings.SetAreDevToolsEnabled(false);
         let _ = settings.SetIsZoomControlEnabled(false);
+        let _ = settings.SetIsBuiltInErrorPageEnabled(false);
     }
+
+    // 导航隔离：仅允许内嵌 NavigateToString 页面（data:text/html / about:blank），阻止外部跳转与弹窗。
+    let mut nav_tok = windows::Win32::System::WinRT::EventRegistrationToken::default();
+    let nav_handler = NavigationStartingEventHandler::create(Box::new(|_, args| {
+        if let Some(args) = args {
+            let mut uri = windows::core::PWSTR(std::ptr::null_mut());
+            if args.Uri(&mut uri).is_ok() && !uri.0.is_null() {
+                let s = CoTaskMemPWSTR::from(uri).to_string();
+                let low = s.trim().to_ascii_lowercase();
+                let allowed = low.is_empty()
+                    || low == "about:blank"
+                    || low.starts_with("data:text/html");
+                if !allowed {
+                    let _ = args.SetCancel(true);
+                }
+            }
+        }
+        Ok(())
+    }));
+    let _ = webview.add_NavigationStarting(&nav_handler, &mut nav_tok);
+
+    let mut win_tok = windows::Win32::System::WinRT::EventRegistrationToken::default();
+    let win_handler = NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+        if let Some(args) = args {
+            let _ = args.SetHandled(true);
+        }
+        Ok(())
+    }));
+    let _ = webview.add_NewWindowRequested(&win_handler, &mut win_tok);
 
     let html_w = to_wide(html);
     webview

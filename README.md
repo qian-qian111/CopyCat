@@ -1,27 +1,40 @@
 # CopyCat
 
-> 基于 Rust 的 Windows 屏幕划选取字工具：**按住 `Alt` + 右键拖框，松手即进剪贴板。**
+> 基于 Rust 的 Windows 屏幕划选取字与**图内原位翻译**工具：**`Alt` + 右键拖框即取字，`Alt+T` 在原图位置直接覆盖译文。**
 
-面向**网课视频、PPT、PDF、编程题、多栏网页与表格**等“看得见却选不中”的场景。
-**纯原生 Rust + ONNX Runtime（零 Python 依赖）**，内置 **PP-OCRv5 mobile** 离线模型与 **Win11 Fluent 极简工作台**（支持浅色 / 深色 / 跟随系统主题）。
+面向**网课视频、PPT、PDF、双栏学术论文、多语种漫画、编程题与网页表格**等“看得见却选不中”的场景。
+**纯原生 Rust + ONNX Runtime（零 Python 依赖）**，内置 **PP-OCRv5 mobile（中 / 英 / 日 + 韩文离线识别）** 与 **Win11 Fluent 极简工作台**（浅色 / 深色 / 跟随系统）。
 
 ---
 
 ## 核心特性
 
-- **不干扰日常右键**：仅按住 `Alt` 时右键拖框才触发；普通右键菜单完全不受影响。
-- **UIA 精确取字优先**：网页、Win32 控件、Electron 应用优先通过 UI Automation 直接读取原文（零误差、毫秒级）；视频、图片、Canvas 等自动回退 OCR。
-- **原生 PP-OCRv5 离线引擎**：基于 `ort` 动态加载 `onnxruntime.dll`，自带 18,383 字符字典（覆盖常见希腊字母、上下标与数学符号，手写体增强），无需安装 Python。
-- **版面与算法增强**：
-  - 多栏文档递归 **XY-Cut** 阅读顺序排序（防误拆表格）；
-  - 竖排中文自动逆时针旋转 90° 识别；
-  - 倾斜文本（8°–45°）PCA 旋转矫正裁剪与主轴防截断余量；
-  - 自适应边缘留白、小字号自动放大、边缘表格分隔线剥离与墨迹紧凑裁剪；
-  - 字符级置信度与数学括号失配/漏字检测，混合模式更精准地决定是否回退视觉 AI。
-- **三种识别模式**：本地离线（`local`）/ 混合模式（`hybrid`，默认）/ 纯 AI（`ai`），支持 OpenAI 兼容视觉接口（智谱 GLM / 通义千问 / OpenAI / Ollama / 自定义），API Key 使用 Windows **DPAPI** 加密存储。
-- **场景化后处理**：支持 `general`（通用保守）/ `oj_code`（OJ 代码与连续行号剔除）/ `math_matrix`（教材公式与 C 邻接矩阵重建）/ `all`（完整清洗）。
-- **Win11 Fluent 工作台**：WebView2 内嵌无边框界面，支持**浅色 / 深色 / 跟随系统**切换、可折叠参数抽屉、连取拼接、历史搜索/导入导出、预览编辑（`Ctrl+Enter` 复制）、一键中英翻译及日志轮转/诊断包导出。
-- **单文件便携版 & 安装版**：自解压带 `CCPAYL2` SHA-256 完整性校验，支持 `portable.flag` / `--portable` 真便携隔离模式。
+### 1. 屏幕取字（`Alt` + 右键 / `Alt+Q`）
+- **不干扰日常右键**：仅按住 `Alt` 拖框才触发；普通右键菜单完全不受影响。
+- **四级通道**：**UIA 精确取字**（网页 / Win32 / Electron 零误差毫秒级）→ **本地 PP-OCRv5**（默认引擎，中/英/日 + 韩文自动切换）→ **Windows OCR**（可选快引擎）→ **视觉 AI 回退**（手写公式 / 模糊截图）。
+- **版面与算法增强**：双栏论文递归 **XY-Cut**（含通栏图表水平空白带回退拆分）、竖排中文旋转识别、倾斜矫正、自适应留白、超宽行空白谷底切段、数学括号与矩阵结构后处理。
+- **场景化后处理**：`general`（通用保守）/ `oj_code`（代码与 OJ 行号剔除）/ `math_matrix`（公式与 C 邻接矩阵重建）/ `all`（完整清洗）。
+
+### 2. 图内原位翻译（`Alt+T`，不污染剪贴板）
+- **纯 Win32 ARGB 软边圆角覆盖层**：底色自适应（浅底深字 / 深底浅字）、零重影、邮箱/URL/纯数字/未变化块自动透出。
+- **5 键浮动控制胶囊**：`看原文 | 穿透 | 钉住 | 字号 | ×`——点击**字号**可在 `auto`（60% 上中位数整页均衡）、`auto-2`、`auto+2`、`11 / 14 / 16 / 19 / 22px` 间**零 API 请求实时重绘**。
+- **多语种与漫画适配**：内置中/英/日 18,383 字符字库 + 韩文 `PP-OCRv5` 识别模型（11,172 现代音节，按需懒加载，`auto` 模式低召回自动切韩文）；支持日漫竖排 **RTL** 气泡与倾斜行（`≥ 5°`）双线性逆仿射旋转卡片防叠字。
+- **Smart Lock 可选自动翻译（默认关闭）**：先用 `Alt+T` 框定阅读区，滚轮滚动时隐藏并保持锁定，滚停防抖后以 `8×8` 灰度指纹（`< 0.1 ms`）确认画面变化再静默重译；切窗 / 移窗 / 最小化 / `Esc` / 胶囊 `×` 即刻撤防。
+- **学术保护与上下文一致性**：公式（`$$...$$` / `$...$`）、代码、URL 与 `[12, 13]` 引用编号自动替换为 `⟦k⟧` 占位符保护；支持 `glossary.txt` 术语表（最多 40 条）与 `≤ 160` 字滚动短上下文注入。
+- **速度与容错**：全局 `ureq::Agent` HTTP/TLS 连接池、`8 条 × 3 路` 并发、1024 条真 LRU 缓存；遇到 `1301` / `content_filter` / 礼貌拒译时自动递归二分隔离，保留其余正常句子且绝不把拒译话术贴到画面上。
+
+### 3. 可自定义双提示词与本地回退
+- 设置页支持直接编辑 `ocr_prompt.txt`（AI 识图提示词）与 `translate_prompt.txt`（图内翻译提示词，支持 `{target}` / `{max_idx}`），各附**「重置原始提示词」**按钮。
+- `hybrid` 模式下若 AI 识图拒识或失败且本地 `PP-OCRv5` 已有结果，自动回退至本地识别文本，绝不把拒识话术写入剪贴板。
+
+### 4. 安全与隐私设计
+- **API Key 只写不读**：Windows **DPAPI** 加密存储；设置页绝不把明文 Key 回传至 WebView JS（仅显示保存状态，留空保存保持不变，点「清除」才删除；拉取模型/测试连接仅在同源时复用已存 Key）。
+- **传输协议安全**：默认仅允许 **`https://`** 与本机回环（`localhost` / `127.0.0.1` / `::1`）；保留开源局域网自部署多样性——若需连接非本机明文 HTTP（如局域网 Ollama `http://192.168.x.x:11434/v1`），可在设置页显式开启**「允许非本机明文 HTTP」**（默认关闭）。
+- **WebView2 沙箱收紧**：启用严格 **CSP**（`default-src 'none'; connect-src 'none'; ...`）、禁用开发者工具/右键菜单/错误页、拦截所有外部导航与弹窗。
+- **诊断包全路径脱敏**：导出诊断 ZIP 时统一脱敏 `uia:` / `raw:` / `paddle:` / `ai:` / `translate sample:` / `som[i]` / 拒译与 `AI 拒识:` 文本、无时间戳续行以及 URL 参数 / Bearer / `sk-...` 密钥；`log::log()` 强制单行写入防换行绕过。
+
+### 5. Win11 Fluent 工作台
+- 无边框 WebView2 界面（浅色 / 深色 / 跟随系统）、可折叠参数抽屉、连取拼接、历史搜索 / 安全 UTF-8 导入导出、预览编辑（`Ctrl+Enter` 复制）、一键中英翻译、日志轮转与脱敏诊断包导出。
 
 ---
 
@@ -29,41 +42,39 @@
 
 前往 [Releases](https://github.com/qian-qian111/CopyCat/releases) 下载（**无需 Python 环境**，系统需具备 Edge WebView2 运行时，Windows 11 已自带）：
 
-- **`CopyCat-Portable.exe`**（约 **29.1 MB**，解压后约 49 MB）
-  - 双击即用，首次启动校验 SHA-256 后释放至 `%LOCALAPPDATA%\CopyCat\app\`。
+- **`CopyCat-Portable.exe`**（约 **37.2 MB**，内含中/英/日 + 韩文 PP-OCRv5 模型）
+  - 双击即用，首次启动校验 `CCPAYL2` SHA-256 后释放至 `%LOCALAPPDATA%\CopyCat\app\`。
   - **真便携模式**：在 EXE 同级放置空文件 `portable.flag` 或传 `--portable`，运行环境、配置、历史与 WebView2 缓存均集中在同级 `CopyCat-data\` 中。
   - 卸载：`CopyCat-Portable.exe --uninstall`。
-- **`CopyCat-Setup.exe`**（约 **29.1 MB**）
+- **`CopyCat-Setup.exe`**（约 **37.2 MB**）
   - 无需管理员权限，一键安装到 `%LOCALAPPDATA%\Programs\CopyCat`，自动创建桌面/开始菜单快捷方式及系统卸载项。
+- **`SHA256SUMS.txt`**：随每个 Release 提供的独立校验文件。
 
-> **提示**：安装包目前未购置代码签名证书，首次运行若弹出 Windows SmartScreen 拦截，点击「更多信息 → 仍要运行」即可。
+> **关于代码签名与校验**：安装包暂未购置付费代码签名证书，首次运行若弹出 Windows SmartScreen 拦截，点击「更多信息 → 仍要运行」即可。文件尾部的 `CCPAYL2` SHA-256 用于防下载损坏，不替代发布者数字签名；请务必从官方 GitHub Release 下载并核对 `SHA256SUMS.txt` / Release 附件 `digest`。
 
 ### 常用操作
 
 | 操作 | 效果 |
 |---|---|
-| `Alt` + 鼠标右键拖框 | 按当前模式取字并写入剪贴板 |
+| `Alt` + 鼠标右键拖框 | 按当前模式取字并写入剪贴板（默认 `UIA → PP-OCRv5 → 视觉 AI`） |
 | `Shift` + `Alt` + 右键拖框 | 临时跳过 UIA，强制使用本地 PP-OCRv5 |
 | `Alt+Q` | 弹出全屏框选遮罩（左键拖框取字） |
-| `Alt+W` | 暂停 / 恢复取字 |
-| `Esc` | 取消当前框选 |
+| `Alt+T` | 图内原位翻译覆盖层（不改剪贴板） |
+| `Alt+W` | 暂停 / 恢复取字（并撤防自动翻译锁定） |
+| `Esc` | 取消框选 / 隐藏译文覆盖层并撤防锁定 |
 | `Ctrl+Enter` | 在主界面预览框中保存并复制当前文本 |
 | 双击托盘图标 | 打开主界面（工作台 / 参数抽屉 / 日志 / 设置） |
 
 ---
 
-## 离线基准参考（20 用例梯度评测 · PP-OCRv5）
+## 测试与可复现性说明
 
-在本地 20 个分层难度合成与渲染用例（L1 印刷/代码/基础公式 → L2 深色代码/希腊公式/表格/紧裁剪 → L3 双栏论文/竖排/倾斜 14°/楷体/OJ 行号 → L4 行楷/低对比度模糊/极小字/双栏公式/倾斜 26°）上全链路实测（`--release`）：
-
-| 指标 | 数值 |
-|---|---|
-| 平均字符错误率（CER） | **2.91%** |
-| L1 / L2 / L3 / L4 分层平均 CER | **0.74%** / **5.53%** / **0.33%** / **5.12%** |
-| 20 用例总推理耗时（CPU） | **2312 ms** |
-| 典型 `0.00%` CER 用例 | 印刷中文、中英技术文、基础 C 代码（含独立 `}`）、表格、双栏论文、竖排中文、楷体、行楷、OJ 行号、14° 倾斜 |
-
-> **诚实边界**：密集希腊字母公式（如 `∃` / `γ` / `∏`）、严重低对比度模糊截图以及草稿纸手写演算属于轻量 mobile 模型的客观瓶颈；混合模式下质量评估会将其压低并自动交由视觉 AI 兜底。
+- **CI 自动验证**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：每次推送/PR 在 `windows-latest` 上校验版本号一致性、`node --check copycat/src/ui/assets/main.js`、`deps-manifest.json` 合法性，以及 `copycat` 与 `launcher` 的全部单元测试（不依赖外部 ONNX 权重）。
+- **外部二进制校验清单**：[`copycat/deps-manifest.json`](copycat/deps-manifest.json) 固定记录了 5 个模型/字典文件与 `onnxruntime.dll` / `WebView2Loader.dll` 的精确字节数、版本、来源及 SHA-256；`package.py` 打包前会逐项强校验。
+- **基准与端到端边界（如实说明）**：
+  - 本地 20 用例分层 OCR 回归（`gradient_eval_pipeline`，`--release`）标记为 `#[ignore]`，需自行备齐 `deps-manifest.json` 所列 ONNX 模型后运行；
+  - 真实网页、韩漫/日漫压测与 Win32 真窗口 E2E 属于作者本机回归结果（不随仓提交第三方测试图片或私钥），仓库本身只提供可自动复现的单元测试与 CI 检查。
+  - **版本文档约定**：`README.md` 在大/次版本（如 `v1.0 → v1.1 → v1.3`）集中更新；细分修订细节见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
 
@@ -71,32 +82,35 @@
 
 ```text
 CopyCat/
-├── LICENSE                 # GPL-3.0
+├── .github/workflows/ci.yml    # Windows CI（版本一致性 / JS / 单元测试）
+├── LICENSE                     # GPL-3.0
 ├── README.md
-├── copycat/                # 主程序（Rust + WebView2 + 原生 ONNX Runtime）
+├── CHANGELOG.md
+├── copycat/                    # 主程序（Rust + WebView2 + 原生 ONNX Runtime）
 │   ├── Cargo.toml
-│   ├── build.rs            # 内嵌 main.html/css/js + Windows 资源与清单编译
-│   ├── package.py          # 生成 CCPAYL2 单文件便携版与安装版 SFX
+│   ├── build.rs                # 内嵌前端资源 + Windows VERSIONINFO / 清单编译
+│   ├── deps-manifest.json      # 外部模型与 DLL 固定版本、来源及 SHA-256
+│   ├── package.py              # 校验依赖并生成 CCPAYL2 便携版 / 安装版 / SHA256SUMS.txt
 │   ├── dist/
 │   │   ├── WebView2Loader.dll
 │   │   └── 使用说明.md
-│   ├── res/                # 图标、manifest、rc 资源
+│   ├── res/                    # 图标、manifest、rc 资源
 │   └── src/
 │       ├── main.rs / app.rs / pipeline.rs
-│       ├── capture/        # BitBlt / PrintWindow 抓屏与框选遮罩
-│       ├── core/           # 配置、DPAPI 加密、剪贴板、历史、日志、诊断导出、自启
-│       ├── input/          # 低级鼠标钩子、Raw Input、全局热键
+│       ├── capture/            # BitBlt / PrintWindow 抓屏、指纹与框选遮罩
+│       ├── core/               # 配置、DPAPI、剪贴板、历史、单行日志、诊断脱敏导出、自启
+│       ├── input/              # 低级钩子、Raw Input 双通道滚轮、全局热键
 │       ├── ocr/
-│       │   ├── native/     # PP-OCRv5/v4 离线引擎（mod / img / det / rec）
-│       │   ├── uia.rs / winocr.rs / ai.rs / paddle.rs
+│       │   ├── native/         # PP-OCRv5（中/英/日 + 韩文懒加载）离线引擎
+│       │   ├── uia.rs / winocr.rs / ai.rs / blocks.rs / paddle.rs
 │       │   ├── postfix.rs / rules.rs / types.rs
-│       ├── text/clean.rs   # 同行合并、折行合并、前缀/点赞数清洗、去重
-│       └── ui/             # 托盘、气泡提示、WebView2 宿主、IPC、设置及前端资源
-└── launcher/               # 自解压启动器（launcher）与一键安装器（installer）
+│       ├── text/clean.rs
+│       └── ui/                 # 托盘、提示气泡、图内翻译覆盖层、WebView2（CSP/导航隔离）、IPC、设置
+└── launcher/                   # 自解压启动器（launcher）与一键安装器（installer）
     ├── Cargo.toml
     ├── build.rs
     ├── res/
-    └── src/                # main.rs / installer.rs / payload.rs / splash.rs
+    └── src/                    # main.rs / installer.rs / payload.rs / splash.rs
 ```
 
 ---
@@ -105,57 +119,27 @@ CopyCat/
 
 ### 环境要求
 - Windows 10 / 11 + Rust 工具链（`x86_64-pc-windows-gnu` 或 `msvc`；`gnu` 目标需 `windres`）
-- Python 3.10+（仅用于运行 `package.py` 打包，运行时零 Python 依赖）
-- 外部二进制（**因体积与许可原因未提交至 Git 历史**）：
-  1. **PP-OCRv5 mobile 模型与字典** → 放入 `copycat/models/`：
-     - `ch_PP-OCRv5_det_mobile.onnx`
-     - `ch_PP-OCRv5_rec_mobile.onnx`
-     - `ppocrv5_keys.txt`
-     （也可使用 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) / [RapidOCR](https://github.com/RapidAI/RapidOCR) 导出的对应 ONNX 模型；若自行将 server 级模型放入用户 `<data_dir>/models/` 也会自动优先加载。）
-  2. **`onnxruntime.dll`** → 放入 `copycat/runtime/onnxruntime.dll`（须兼容 `ort = 2.0.0-rc.15` / `api-23`，如通过 ONNX Runtime 官方 Release 获取）。
+- Python 3.10+（仅用于 `package.py` 打包；运行时零 Python 依赖）
+- 外部依赖（因体积与许可未提交至 Git，须匹配 `copycat/deps-manifest.json` 校验和）：
+  - `copycat/models/`：`ch_PP-OCRv5_det_mobile.onnx`、`ch_PP-OCRv5_rec_mobile.onnx`、`ppocrv5_keys.txt`，可选 `korean_PP-OCRv5_mobile_rec.onnx` + `ppocrv5_korean_dict.txt`
+  - `copycat/runtime/onnxruntime.dll`（Windows x64，`ort = 2.0.0-rc.15` / `api-23`）
+  - `copycat/dist/WebView2Loader.dll`（x64，已在仓内或可按清单核验）
 
 ### 构建与打包命令
 
 ```powershell
 # 1. 运行单元测试
-cargo test --manifest-path copycat/Cargo.toml
-cargo test --manifest-path launcher/Cargo.toml
+cd copycat && cargo test
+cd ..\launcher && cargo test
 
-# 2. 编译 Release 主程序与启动器/安装器
-cargo build --release --manifest-path copycat/Cargo.toml
-cargo build --release --manifest-path launcher/Cargo.toml
-
-# 3. 打包单文件便携版 & 安装版（输出至 copycat/dist/）
-python copycat/package.py
+# 2. 编译 Release 并打包（自动校验 deps-manifest.json 并输出 SHA256SUMS.txt）
+cd ..\copycat && cargo build --release
+cd ..\launcher && cargo build --release
+cd ..\copycat && python package.py --version v1.3.3
 ```
 
 ---
 
-## 常用配置项
+## 开源许可
 
-所有设置均可在主界面与「设置」页直接修改，保存在 `%APPDATA%\CopyCat\config.txt`（便携模式位于 `CopyCat-data\data\config.txt`）：
-
-| 配置键 | 默认值 | 说明 |
-|---|---|---|
-| `ocr_mode` | `hybrid` | `local` 本地 / `hybrid` 混合 / `ai` 纯 AI |
-| `engine` | `paddle` | `paddle`（PP-OCRv5 离线）/ `win`（Windows OCR） |
-| `uia_first` | `true` | 优先通过 UI Automation 直接读取控件/网页文本 |
-| `post_mode` | `general` | `general` / `oj_code` / `math_matrix` / `all` |
-| `theme` | `system` | 界面主题：`system` 跟随系统 / `light` 浅色 / `dark` 深色 |
-| `hotkey_pick` / `hotkey_toggle` | `Alt+Q` / `Alt+W` | 框选与暂停热键 |
-| `concat_mode` | `false` | 连取拼接模式 |
-| `preview_before_copy` | `false` | 识别后先预览编辑再手动复制 |
-| `history_limit` | `10` | 历史保留条数（`1–50`） |
-| `ai_fallback_score` | `0.85` | 混合模式低质量触发阈值（`0–1`） |
-| `ai_api_key_enc` | 空 | 使用 Windows DPAPI 加密保存的视觉 AI Key |
-
-> 配置了 `ai_api_key` 后，仅在触发 AI 回退或手动翻译时才向你设置的接口发送数据；留空则完全离线运行。
-
----
-
-## 许可证与致谢
-
-- 本项目源码采用 [GPL-3.0](LICENSE) 许可证开源。
-- 离线 OCR 模型来源：[PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)（Apache-2.0），经 [RapidOCR](https://github.com/RapidAI/RapidOCR) 转换分发。
-- 推理运行时：[ONNX Runtime](https://github.com/microsoft/onnxruntime)（MIT）与 [ort](https://github.com/pykeio/ort)。
-- 界面运行时：Microsoft Edge WebView2（`webview2-com` / `WebView2Loader.dll`）。
+本项目遵循 [GPL-3.0](LICENSE) 许可证开源。

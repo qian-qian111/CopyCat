@@ -400,6 +400,8 @@
   let DEFAULTS = null;
   let DEFAULT_OCR_PROMPT = '';
   let DEFAULT_TRANSLATE_PROMPT = '';
+  let KEY_SET = false;
+  let keyCleared = false;
   let fetching = false;
   let engine = 'paddle';
 
@@ -478,7 +480,12 @@
     paintThemeSeg(c.theme || 'system');
     applyTheme(c.theme || 'system');
     $('ai_base_url').value = c.ai_base_url || '';
-    $('ai_api_key').value = c.ai_api_key || '';
+    KEY_SET = !!c.ai_api_key_set;
+    keyCleared = false;
+    $('ai_api_key').value = '';
+    $('ai_api_key').placeholder = KEY_SET ? '已加密保存（留空保持不变）' : '留空则不启用 AI';
+    if ($('clearKeyBtn')) $('clearKeyBtn').hidden = !KEY_SET;
+    $('allow_insecure_http').checked = !!c.allow_insecure_http;
     $('ai_model').value = c.ai_model || '';
     $('translate_model').value = c.translate_model || '';
     $('auto_translate').checked = !!c.auto_translate;
@@ -548,6 +555,19 @@
     else { el.type = 'password'; $('toggleKey').textContent = '显示'; }
   });
 
+  if ($('clearKeyBtn')) {
+    $('clearKeyBtn').addEventListener('click', () => {
+      keyCleared = true;
+      $('ai_api_key').value = '';
+      $('ai_api_key').placeholder = '点「保存并应用」后将清除已存 Key';
+      $('clearKeyBtn').hidden = true;
+      setStatus('已标记清除 API Key（点「保存并应用」生效）。', null);
+    });
+  }
+  $('ai_api_key').addEventListener('input', () => {
+    if ($('ai_api_key').value.trim().length > 0) keyCleared = false;
+  });
+
   $('fetchBtn').addEventListener('click', () => {
     if (fetching) return;
     const url = $('ai_base_url').value.trim();
@@ -556,7 +576,12 @@
     $('fetchBtn').disabled = true;
     $('fetchBtn').textContent = '拉取中…';
     setStatus('正在拉取模型列表…', null);
-    send({cmd:'fetch_models', base_url: url, api_key: $('ai_api_key').value.trim()});
+    send({
+      cmd: 'fetch_models',
+      base_url: url,
+      api_key: $('ai_api_key').value.trim(),
+      allow_insecure_http: $('allow_insecure_http').checked
+    });
   });
 
   $('testBtn').addEventListener('click', () => {
@@ -567,7 +592,13 @@
     $('testBtn').disabled = true;
     $('testBtn').textContent = '测试中…';
     setStatus('正在测试连接…', null);
-    send({cmd:'test_ai', base_url: url, api_key: $('ai_api_key').value.trim(), model: model});
+    send({
+      cmd: 'test_ai',
+      base_url: url,
+      api_key: $('ai_api_key').value.trim(),
+      model: model,
+      allow_insecure_http: $('allow_insecure_http').checked
+    });
   });
 
   $('resetOcrPromptBtn').addEventListener('click', () => {
@@ -600,6 +631,8 @@
       upscale: numOr($('upscale').value, 0),
       ai_base_url: $('ai_base_url').value.trim(),
       ai_api_key: $('ai_api_key').value.trim(),
+      ai_api_key_clear: keyCleared,
+      allow_insecure_http: $('allow_insecure_http').checked,
       ai_model: $('ai_model').value.trim(),
       translate_model: $('translate_model').value.trim(),
       auto_translate: $('auto_translate').checked,
@@ -651,7 +684,8 @@
     $('ocr_prompt').value = DEFAULT_OCR_PROMPT;
     $('translate_prompt').value = DEFAULT_TRANSLATE_PROMPT;
     $('ai_base_url').value = DEFAULTS.ai_base_url;
-    $('ai_api_key').value = DEFAULTS.ai_api_key || '';
+    $('ai_api_key').value = '';
+    $('allow_insecure_http').checked = false;
     $('ai_model').value = DEFAULTS.ai_model;
     $('translate_model').value = DEFAULTS.translate_model || '';
     $('ai_fallback_score').value = DEFAULTS.ai_fallback_score;

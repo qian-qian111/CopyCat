@@ -15,7 +15,7 @@ use std::process::Command;
 
 use splash::Splash;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn main() {

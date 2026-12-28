@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "note": "Pinned checksums and upstream provenance for external binaries bundled by copycat/package.py (not committed to Git).",
+  "files": [
+    {
+      "path": "models/ch_PP-OCRv5_det_mobile.onnx",
+      "size": 4819576,
+      "sha256": "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
+      "upstream": "PaddlePaddle PP-OCRv5 mobile detection model (ONNX export)",
+      "required": true
+    },
+    {
+      "path": "models/ch_PP-OCRv5_rec_mobile.onnx",
+      "size": 16631306,
+      "sha256": "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5",
+      "upstream": "PaddlePaddle PP-OCRv5 mobile recognition model (CN/EN/JP, ONNX export)",
+      "required": true
+    },
+    {
+      "path": "models/ppocrv5_keys.txt",
+      "size": 74011,
+      "sha256": "17665d27ed39f0deb82007859992d626d3105d0ee4578c120b7c72138dc04d05",
+      "upstream": "PP-OCRv5 dictionary (18,383 chars, covers CN/EN/JP kana & common kanji)",
+      "required": true
+    },
+    {
+      "path": "models/korean_PP-OCRv5_mobile_rec.onnx",
+      "size": 13401252,
+      "sha256": "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa",
+      "upstream": "https://huggingface.co/monkt/paddleocr-onnx (korean_PP-OCRv5_mobile_rec.onnx)",
+      "required": false
+    },
+    {
+      "path": "models/ppocrv5_korean_dict.txt",
+      "size": 47451,
+      "sha256": "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7",
+      "upstream": "https://huggingface.co/monkt/paddleocr-onnx (ppocrv5_korean_dict.txt, 11,172 Hangul syllables)",
+      "required": false
+    },
+    {
+      "path": "runtime/onnxruntime.dll",
+      "size": 22668640,
+      "sha256": "443c0065fcdba17618ddef05050308f4b471893c5c7da0337d6957c9073ad8a7",
+      "version": "1.32.0.20261112.6.fab30a4",
+      "upstream": "Microsoft ONNX Runtime (Windows x64 dynamic DLL, compatible with ort = 2.0.0-rc.15 / api-23)",
+      "required": true
+    },
+    {
+      "path": "dist/WebView2Loader.dll",
+      "size": 165968,
+      "sha256": "462b36fd1be6ca9f7563466a89e57c41ef4a4def3e0a84fa885d203aea4a3aaf",
+      "version": "1.0.2903.40",
+      "upstream": "Microsoft.Web.WebView2 NuGet package (x64 WebView2Loader.dll)",
+      "required": true
+    }
+  ]
+}

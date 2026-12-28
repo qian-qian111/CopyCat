@@ -31,7 +31,9 @@ pub fn cfg_json(c: &Config) -> Value {
         "auto_translate_delay_ms": c.auto_translate_delay_ms,
         "overlay_font_size": c.overlay_font_size,
         "context_inject": c.context_inject,
-        "ai_api_key": c.ai_api_key,
+        // 只写不读：不把解密后的明文 API Key 下发给 WebView JS
+        "ai_api_key_set": !c.ai_api_key.trim().is_empty(),
+        "allow_insecure_http": c.allow_insecure_http,
         "ai_fallback_score": ((c.ai_fallback_score as f64) * 100.0).round() / 100.0,
         "show_toast": c.show_toast,
         "merge_lines": c.merge_lines,
@@ -149,8 +151,15 @@ pub fn save_from_cfg(g: &Value) -> Config {
         if let Some(n) = g.get("auto_translate_delay_ms").and_then(|x| x.as_u64()) {
             c.auto_translate_delay_ms = n.clamp(400, 3000);
         }
-        if let Some(k) = s("ai_api_key") {
-            c.ai_api_key = k;
+        if g.get("ai_api_key_clear").and_then(|x| x.as_bool()).unwrap_or(false) {
+            c.ai_api_key.clear();
+        } else if let Some(k) = s("ai_api_key") {
+            if !k.is_empty() {
+                c.ai_api_key = k;
+            }
+        }
+        if let Some(b) = g.get("allow_insecure_http").and_then(|x| x.as_bool()) {
+            c.allow_insecure_http = b;
         }
         if let Some(f) = g.get("ai_fallback_score").and_then(|x| x.as_f64()) {
             c.ai_fallback_score = (f as f32).clamp(0.0, 1.0);
@@ -206,16 +215,32 @@ unsafe fn post_result(hwnd: HWND, payload: String) {
     }
 }
 
+/// 若前端留空 Key，仅在目标与已保存配置同源时才复用已存 Key（防止更换 URL 测试时把旧 Key 误发往新主机）。
+fn resolve_request_key(base_url: &str, supplied_key: String) -> String {
+    if !supplied_key.trim().is_empty() {
+        return supplied_key;
+    }
+    let cur = config::current();
+    let req_orig = ai::endpoint_origin(base_url);
+    let cur_orig = ai::endpoint_origin(&cur.ai_base_url);
+    if !req_orig.is_empty() && req_orig == cur_orig {
+        cur.ai_api_key
+    } else {
+        String::new()
+    }
+}
+
 /// 后台线程拉取模型列表，完成后回传。
-pub fn fetch_models(hwnd: HWND, base_url: String, api_key: String) {
-    if base_url.is_empty() {
-        let payload = json!({"kind":"models","ok":false,"message":"请先填写接口地址"}).to_string();
+pub fn fetch_models(hwnd: HWND, base_url: String, api_key: String, allow_insecure_http: bool) {
+    if let Err(e) = ai::validate_base_url(&base_url, allow_insecure_http) {
+        let payload = json!({"kind":"models","ok":false,"message": e}).to_string();
         unsafe { post_result(hwnd, payload) };
         return;
     }
+    let effective_key = resolve_request_key(&base_url, api_key);
     let h_val = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let payload = match ai::list_models(&base_url, &api_key) {
+        let payload = match ai::list_models(&base_url, &effective_key, allow_insecure_http) {
             Ok(list) => {
                 let pidx = ai::provider_index(&base_url);
                 let presets: Vec<String> = ai::PROVIDERS[pidx].2.iter().map(|s| s.to_string()).collect();
@@ -240,10 +265,22 @@ pub fn fetch_models(hwnd: HWND, base_url: String, api_key: String) {
 }
 
 /// 后台线程测试 AI 连接，完成后回传。
-pub fn test_ai(hwnd: HWND, base_url: String, api_key: String, model: String) {
+pub fn test_ai(
+    hwnd: HWND,
+    base_url: String,
+    api_key: String,
+    model: String,
+    allow_insecure_http: bool,
+) {
+    if let Err(e) = ai::validate_base_url(&base_url, allow_insecure_http) {
+        let payload = json!({"kind":"test","ok":false,"message": format!("✕ {e}")}).to_string();
+        unsafe { post_result(hwnd, payload) };
+        return;
+    }
+    let effective_key = resolve_request_key(&base_url, api_key);
     let h_val = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let payload = match ai::test_connection(&base_url, &api_key, &model) {
+        let payload = match ai::test_connection(&base_url, &effective_key, &model, allow_insecure_http) {
             Ok(reply) => {
                 let r = if reply.is_empty() {
                     "OK".to_string()

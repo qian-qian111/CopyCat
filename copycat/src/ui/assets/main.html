@@ -2,6 +2,7 @@
 <html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
 <title>CopyCat</title>
 <style>
 /*__CC_STYLE__*/
@@ -319,11 +320,19 @@
               <input type="text" id="ai_base_url" placeholder="https://open.bigmodel.cn/api/paas/v4">
             </div>
             <div class="field">
-              <label>API Key</label>
+              <label>API Key <span class="hint" id="apiKeyHint">（只写不读 · DPAPI 加密保存）</span></label>
               <div class="row-inline">
-                <input class="grow" type="password" id="ai_api_key" placeholder="留空则不启用 AI">
+                <input class="grow" type="password" id="ai_api_key" placeholder="留空则不启用 AI" autocomplete="off">
                 <button class="btn small" id="toggleKey" type="button">显示</button>
+                <button class="btn small" id="clearKeyBtn" type="button" hidden>清除</button>
               </div>
+            </div>
+            <div class="row" style="grid-column: 1 / -1; border-top:none; padding:2px 0 0 0">
+              <div>
+                <div class="row-title">允许非本机明文 HTTP</div>
+                <div class="row-desc">仅 HTTPS 与本机回环（localhost / 127.0.0.1 / ::1）默认放行；连接局域网 Ollama（如 http://192.168.x.x:11434/v1）时请显式开启（存在明文传输风险）。</div>
+              </div>
+              <label class="switch"><input type="checkbox" id="allow_insecure_http"><span class="slider"></span></label>
             </div>
             <div class="field" style="grid-column: 1 / -1">
               <label>视觉识别模型</label>

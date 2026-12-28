@@ -114,6 +114,8 @@ pub struct Config {
     pub context_inject: bool,
     /// API key，为空则不启用 AI 回退
     pub ai_api_key: String,
+    /// 允许非本机地址使用明文 http://（例如局域网 Ollama；默认关闭以防 Key/截图明文泄露）
+    pub allow_insecure_http: bool,
     /// OCR 质量低于这个分数时调用 AI
     pub ai_fallback_score: f32,
 }
@@ -156,6 +158,7 @@ impl Default for Config {
             overlay_font_size: "auto".to_string(),
             context_inject: true,
             ai_api_key: String::new(),
+            allow_insecure_http: false,
             ai_fallback_score: 0.85,
         }
     }
@@ -442,6 +445,7 @@ impl Config {
                 }
                 "context_inject" => c.context_inject = truthy(v),
                 "ai_api_key" => c.ai_api_key = v.to_string(),
+                "allow_insecure_http" => c.allow_insecure_http = truthy(v),
                 "ai_api_key_enc" => match crate::core::secret::unprotect(v) {
                     Ok(k) => c.ai_api_key = k,
                     Err(e) => {
@@ -545,6 +549,7 @@ impl Config {
                 }
             }
         }
+        txt.push_str(&format!("# 允许非本机地址使用明文 http://（如局域网 Ollama；默认关闭以保护 Key 与截图）\nallow_insecure_http = {}\n", b(self.allow_insecure_http)));
         txt.push_str(&format!("# OCR 质量低于这个分数就调 AI（0~1）\nai_fallback_score = {}\n\n", self.ai_fallback_score));
         txt.push_str("# 混合模式下具体什么时候调用 AI\n");
         txt.push_str(&format!("# 本地质量分低于 ai_fallback_score 时\nai_on_low_quality = {}\n", b(self.ai_on_low_quality)));

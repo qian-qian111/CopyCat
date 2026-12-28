@@ -158,13 +158,21 @@ pub unsafe fn handle_message(hwnd: HWND, msg: &str) {
         "fetch_models" => {
             let base_url = v.get("base_url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let api_key = v.get("api_key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-            settings::fetch_models(hwnd, base_url, api_key);
+            let allow_http = v
+                .get("allow_insecure_http")
+                .and_then(|x| x.as_bool())
+                .unwrap_or_else(|| config::current().allow_insecure_http);
+            settings::fetch_models(hwnd, base_url, api_key, allow_http);
         }
         "test_ai" => {
             let base_url = v.get("base_url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let api_key = v.get("api_key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             let model = v.get("model").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-            settings::test_ai(hwnd, base_url, api_key, model);
+            let allow_http = v
+                .get("allow_insecure_http")
+                .and_then(|x| x.as_bool())
+                .unwrap_or_else(|| config::current().allow_insecure_http);
+            settings::test_ai(hwnd, base_url, api_key, model, allow_http);
         }
         "refresh" => mainwin::push_state(),
         "set_concat" => {

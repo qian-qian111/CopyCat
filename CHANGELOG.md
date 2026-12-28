@@ -4,7 +4,7 @@
 
 ---
 
-## [v1.3.3] - 2026-12-28（GitHub Latest）
+## [v1.3.3] - 2026-12-28（修订版 · GitHub Latest）
 - **隐私与稳定性修复**：
   - **诊断包完整脱敏**（`core/diag.rs` / `core/log.rs`）：
     - `redact_text_log()` 除原有的 `uia:` / `raw:` / `paddle:` / `ai:` 外，新增脱敏 `translate sample:`、`som[i] src=... -> zh=...`（兼容无时间戳行，避免 `som[i]` 中 `]` 误切前缀）、`translate refusal text skipped` 及 `ai failed: AI 拒识:` 后的模型输出片段，仅保留字数与定位信息；
@@ -12,14 +12,22 @@
     - 同步更新诊断包 `system.txt` 中的 `log_text_redacted` 说明。
   - **修复超长中文历史导入崩溃**（`core/history.rs`）：将 `it.text.truncate(200_000)` 替换为按 UTF-8 `is_char_boundary()` 回退的安全截断函数 `truncate_utf8_bytes()`，彻底消除多字节汉字（`200_000 % 3 == 2`）与 Emoji 跨边界导入时的 `panic`。
   - **修复二分拒译统计偏差**（`ocr/ai.rs`）：`fetch_chunk_isolating_refusals()` 改为逐项返回 `refused_flags`，确保 `1301` / `content_filter` 二分隔离条目准确计入 `refused_count` 而非 `omitted_count`，且二分期间的非审核网络/5xx 错误不再误报为拒译。
+- **修订版补充（发布可信度 / CI / 安全收紧 / 文档对齐）**：
+  - **版本号统一为 `1.3.3`**：同步 `copycat/Cargo.toml`、`launcher/Cargo.toml`、`copycat/res/app.rc`、`launcher/res/{launcher,installer}.rc`（PE `FileVersion` / `ProductVersion` 实测 `1.3.3`），`launcher/src/installer.rs` 改用 `env!("CARGO_PKG_VERSION")`；更新双方 `Cargo.lock`。
+  - **CI 与可复现依赖校验**：新增 `.github/workflows/ci.yml`（Windows CI：版本一致性、`node --check`、`deps-manifest.json` 校验、双 crate `cargo test --locked`）与 `copycat/deps-manifest.json`（固定 7 项外部模型/DLL 大小、版本、来源及 SHA-256）；`package.py` 打包前强校验并生成独立 `SHA256SUMS.txt` 发布附件。
+  - **安全收紧（保留开源局域网自部署多样性）**：
+    - `settings.rs` / `ipc.rs` / `main.{html,js}`：**API Key 只写不读**，绝不下发明文 Key 到 WebView JS（仅返回 `ai_api_key_set`，留空保存保持原 Key、点「清除」才删除；拉取模型/测试连接仅在同源时复用已存 Key）；
+    - `webview.rs` / `main.html`：启用严格 **CSP**（`default-src 'none'; connect-src 'none'; ...`）+ `NavigationStarting` 导航隔离（仅允许 `about:blank` / `data:text/html`）+ 拦截新窗口弹窗与禁用内置错误页；
+    - `config.rs` / `ai.rs`：非本机地址默认禁止明文 `http://`（仅 `https://` 与 `localhost` / `127.0.0.1` / `::1` 免确认，同时修复 `[::1]` IPv6 回环解析）；设置页新增**「允许非本机明文 HTTP」**显式开关（默认关闭），兼顾安全与局域网 Ollama 等自建服务多样性。
+  - **文档同步**：重写 `README.md` 与随包 `copycat/dist/使用说明.md`（修正“默认 Windows OCR”过时描述，补齐 `Alt+T`、自动翻译、韩文模型、字号、双提示词与安全说明；以后 `README.md` 按大/次版本集中更新）。
 - **包含 `v1.3.2`（未单独发版）全部改进**：
   - 设置页可编辑 `ocr_prompt.txt` / `translate_prompt.txt`（支持 `{target}`、`{max_idx}`）与一键「重置原始提示词」；
   - AI 识图 `recognize()` 复用共享连接池、拦截 `content_filter` / 礼貌拒识，且 `hybrid` 模式下失败/拒识自动回退本地 `PP-OCRv5` 结果（绝不写入拒识话术到剪贴板）。
-- **验证（全部通过 · 0 警告）**：`copycat` **`71/71`** + `launcher`/`installer` **`4+4`** + `node --check main.js` + **`20/20` 分层 OCR 回归（`--release`，`2.57s`，全部 `drop=0`）** + **`24/24` E2E**（热缓存 `0ms`、视觉核验无重叠/无重影）+ **`8/8` Mock 拒识/拒译端到端测试**（验证 `omitted=0 refused=2 rendered=6` 与 `hybrid` 三类拒识自动回退本地）。
+- **验证（全部通过 · 0 警告）**：`copycat` **`72/72`** + `launcher`/`installer` **`4+4`**（含 `--locked` 校验）+ 版本一致性检查 + `node --check main.js` + `deps-manifest.json` 7/7 校验 + **`20/20` 分层 OCR 回归（`--release`，`2.69s`，全部 `drop=0`）** + **`24/24` E2E** + **`8/8` Mock 拒识/拒译端到端测试**（`omitted=0 refused=2 rendered=6`）+ 3 个 EXE PE `VERSIONINFO=1.3.3` 实测。
 - **校验值**：
-  - `CopyCat-Portable.exe`：`9468d4ea03cf9dd934ca7f74ea8ffc9ce9e06dc20699b71fc76642a8cc2d17bb`（`37.19 MiB`）
-  - `CopyCat-Setup.exe`：`c3362a3809d3a8056651472d7ea0b646c95ce747bbb8bd12489f4f39682b18cc`（`37.23 MiB`）
-  - Payload `CCPAYL2`：`9b0e1c76a3f72c1b833e92e110518e44d1ada16d5936381cc05bc0178db905c3`
+  - `CopyCat-Portable.exe`：`1478df8b52a15146b248f9b71064c403acec976acc1d41eef2c6f827be37a682`（`37.18 MiB`）
+  - `CopyCat-Setup.exe`：`bd819c5a4f60ae0d8a2fb791d661525bfee2a1d06f6b2e10e59e8455d464623e`（`37.23 MiB`）
+  - Payload `CCPAYL2`：`a24253f9e892e39c271d3c48d09acfbe2402ae574c57719642f24f14de883270`
 
 ---
 
