@@ -13,7 +13,7 @@ use base64::Engine;
 use serde::Deserialize;
 
 const TRANS_CACHE_MAX: usize = 512;
-const TRANS_PROMPT_VER: &str = "p3";
+const TRANS_PROMPT_VER: &str = "p5";
 
 struct TransCache {
     map: HashMap<String, String>,
@@ -539,6 +539,40 @@ pub fn translate_blocks_with_stats(
         return Err(first_err.unwrap_or_else(|| "翻译请求失败".into()));
     }
 
+    // 仅在目标语言为中文时检测小模型“原样回显英文长句”，集中补译一次消除复制惯性
+    if target == "zh" {
+        let echo_uids: Vec<usize> = (0..unique_texts.len())
+            .filter(|&uid| {
+                merged[uid]
+                    .as_deref()
+                    .is_some_and(|tr| looks_like_echoed_prose(&unique_masked[uid], tr))
+            })
+            .collect();
+        if !echo_uids.is_empty() {
+            let retry_inputs: Vec<String> =
+                echo_uids.iter().map(|&u| unique_masked[u].clone()).collect();
+            if let Ok(retried) = retry_echoed_items(&url, &api_key, &model, &retry_inputs, target_name) {
+                let mut fixed = 0usize;
+                for (uid, new_val) in echo_uids.into_iter().zip(retried.into_iter()) {
+                    if let Some(nv) = new_val {
+                        if !nv.trim().is_empty()
+                            && !crate::ocr::blocks::is_unchanged_translation(&unique_masked[uid], &nv)
+                        {
+                            merged[uid] = Some(nv);
+                            fixed += 1;
+                        }
+                    }
+                }
+                if fixed > 0 {
+                    crate::core::log::log(&format!(
+                        "translate echo retry fixed {fixed}/{} items (model={model})",
+                        retry_inputs.len()
+                    ));
+                }
+            }
+        }
+    }
+
     let sent_count = unique_texts.len();
     let mut omitted_count = 0usize;
     for uid in 0..unique_texts.len() {
@@ -576,6 +610,31 @@ pub fn translate_blocks_with_stats(
     })
 }
 
+fn looks_like_echoed_prose(orig: &str, translated: &str) -> bool {
+    if !crate::ocr::blocks::is_unchanged_translation(orig, translated) {
+        return false;
+    }
+    let t = orig.trim();
+    if t.len() < 42 || !t.contains(' ') {
+        return false;
+    }
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.len() < 7 {
+        return false;
+    }
+    let alpha = t.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let cjk = t.chars().filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c)).count();
+    if alpha < 36 || cjk != 0 {
+        return false;
+    }
+    // 排除纯标题 / 作者名（通常首字母大写且不含句号/逗号），仅对正文长句触发一次回显补译
+    let lower_words = words
+        .iter()
+        .filter(|w| w.chars().next().is_some_and(|c| c.is_ascii_lowercase()))
+        .count();
+    lower_words >= 3 || t.contains('.') || t.contains(',')
+}
+
 fn request_indexed_chunk(
     url: &str,
     api_key: &str,
@@ -589,9 +648,12 @@ fn request_indexed_chunk(
     }
     let input_json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
     let prompt = format!(
-        "你是学术文献翻译器。把下面 JSON 对象中每个键对应的英文翻译成{target_name}（即使含轻微 OCR 拼写误差如 Submited、dominent、fgures 也请按语义正常翻译）。\n\
-         仅返回包含相同键（\"0\"..\"{}\"）且值为纯字符串的合法 JSON 对象，不要嵌套对象、不要解释。\n\
-         仅当某项本身就是纯作者姓名、机构名（如 Google Brain）、邮箱、纯 URL/arXiv 编号、纯公式或纯论文标题时原样保留，其余正文、摘要、日期说明、Comments/Subjects/Submission history 等字段名都必须译成{target_name}，禁用“状态-of-the-art”类中英夹杂硬译，保留变量符号、引用编号与形如 ⟦0⟧、⟦1⟧ 的占位符原样不动。\n\
+        "你是专业的学术文献与漫画图内翻译器。请把下面 JSON 对象中**每一个键**对应的外文（英文 / 日文 / 韩文）全部翻译成自然流畅的{target_name}。\n\
+         要求：\n\
+         1. 仅返回键为 \"0\"..\"{}\"、值为纯字符串的合法 JSON 对象，不要嵌套对象、不要解释。\n\
+         2. 严禁原样复制外文句子或小节标题（例如 Abstract 译为“摘要”、Method Overview 译为“方法概述”、Experimental Results 译为“实验结果”）；即使有轻微 OCR 错拼（如 Submited、Modem、fgures）也按语义正常译成{target_name}。\n\
+         3. 仅保留人名、机构名、邮箱、URL/arXiv 编号、变量符号与形如 ⟦0⟧、⟦1⟧ 的占位符原样不动；机器学习语境下 Transformer 保留原文（勿译“变压器”），UI 语境下 Dark Card 译为“深色卡片”。\n\
+         4. 禁止中英夹杂硬译（如“状态-of-the-art”），漫画台词与拟声词译为自然口语。\n\
          输入：{input_json}",
         chunk.len().saturating_sub(1)
     );
@@ -623,6 +685,45 @@ fn request_indexed_chunk(
     parse_indexed_translations(&raw_out, chunk.len())
 }
 
+/// 对小模型偶发“原样回显英文长句”的条目做一次极简直译重试（不带例外规则，避免惯性复制）。
+fn retry_echoed_items(
+    url: &str,
+    api_key: &str,
+    model: &str,
+    items: &[String],
+    target_name: &str,
+) -> Result<Vec<Option<String>>, String> {
+    let mut map = serde_json::Map::with_capacity(items.len());
+    for (i, t) in items.iter().enumerate() {
+        map.insert(i.to_string(), serde_json::Value::String(t.clone()));
+    }
+    let input_json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+    let prompt = format!(
+        "请把下面 JSON 中每个键的值直接翻译成{target_name}，严禁原样返回英文。保留 ⟦0⟧ 类占位符与 Transformer 等专有名词。仅返回键为 \"0\"..\"{}\" 的 JSON 对象：\n{input_json}",
+        items.len().saturating_sub(1)
+    );
+    let body = serde_json::json!({
+        "model": model,
+        "temperature": 0.1,
+        "messages": [{"role": "user", "content": prompt}]
+    });
+    let mut req = ureq::post(url)
+        .set("Content-Type", "application/json")
+        .timeout(std::time::Duration::from_secs(45));
+    if !api_key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {api_key}"));
+    }
+    let resp = req.send_json(&body).map_err(|e| format!("回显重试失败: {e}"))?;
+    let parsed: ChatResponse = resp.into_json().map_err(|e| format!("读取重试响应失败: {e}"))?;
+    let raw_out = parsed
+        .choices
+        .and_then(|c| c.into_iter().next())
+        .and_then(|c| c.message)
+        .and_then(|m| m.content)
+        .unwrap_or_default();
+    parse_indexed_translations(&raw_out, items.len())
+}
+
 #[allow(dead_code)]
 pub fn translate_blocks(
     cfg: &crate::core::config::Config,
@@ -637,99 +738,224 @@ pub fn translate_blocks(
 /// 原始换行/尾逗号以及回退到 JSON 数组 `["...", "..."]`。
 fn parse_indexed_translations(raw: &str, expected: usize) -> Result<Vec<Option<String>>, String> {
     let cleaned = strip_code_fence(raw);
-    let parse_map = |s: &str| -> Option<serde_json::Map<String, serde_json::Value>> {
-        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s)
-            .ok()
-            .or_else(|| {
-                let fixed = repair_loose_json(s);
-                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&fixed).ok()
-            })
+    let first_obj = cleaned.find('{');
+    let first_arr = cleaned.find('[');
+    let prefer_obj = match (first_obj, first_arr) {
+        (Some(o), Some(a)) => o < a,
+        (Some(_), None) => true,
+        _ => false,
     };
 
-    if let (Some(s), Some(e)) = (cleaned.find('{'), cleaned.rfind('}')) {
-        if e > s {
-            if let Some(mut obj) = parse_map(&cleaned[s..=e]) {
-                // 若模型多包了一层 {"translations": {...}}（即便附带 note 等元字段）或 {"result": [...]}，自动解包
-                let has_top_num_key = obj.keys().any(|k| k.trim().parse::<usize>().is_ok());
-                if !has_top_num_key {
-                    let nested_num_maps: Vec<String> = obj
-                        .iter()
-                        .filter_map(|(k, v)| match v {
-                            serde_json::Value::Object(m)
-                                if m.keys().any(|ik| ik.trim().parse::<usize>().is_ok()) =>
-                            {
-                                Some(k.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if nested_num_maps.len() == 1 {
-                        if let Some(serde_json::Value::Object(m)) = obj.remove(&nested_num_maps[0]) {
-                            obj = m;
+    let parse_map_result = |s: &str| -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        if let Ok(m) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s) {
+            return Ok(m);
+        }
+        let fixed = repair_loose_json(s);
+        if let Ok(m) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&fixed) {
+            return Ok(m);
+        }
+        // 兼容 JSON 对象后面跟解释文字且解释里含 `}` 的情况：只消费首个合法 JSON 值
+        let mut de = serde_json::Deserializer::from_str(&fixed).into_iter::<serde_json::Value>();
+        if let Some(Ok(serde_json::Value::Object(m))) = de.next() {
+            return Ok(m);
+        }
+        let err = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&fixed)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "invalid object".into());
+        // 兜底：从含未转义引号或尾部截断的字典文本中尽力抢救合法 `"digits": "value"` 对
+        let recovered = extract_loose_kv_map(s);
+        if !recovered.is_empty() {
+            crate::core::log::log(&format!(
+                "translate json loose recovery rescued {}/{expected} entries (orig_err={})",
+                recovered.len(),
+                truncate(&err, 100)
+            ));
+            return Ok(recovered);
+        }
+        Err(format!("译文 JSON 对象解析失败: {err}"))
+    };
+
+    if prefer_obj {
+        if let Some(s) = first_obj {
+            let slice = match cleaned.rfind('}') {
+                Some(e) if e > s => &cleaned[s..=e],
+                _ => &cleaned[s..],
+            };
+            let mut obj = parse_map_result(slice)
+                .map_err(|e| format!("{e}（样本={}）", truncate(slice, 180)))?;
+            // 若模型多包了一层 {"translations": {...}}（即便附带 note 等元字段）或 {"result": [...]}，自动解包
+            let has_top_num_key = obj.keys().any(|k| k.trim().parse::<usize>().is_ok());
+            if !has_top_num_key {
+                let nested_num_maps: Vec<String> = obj
+                    .iter()
+                    .filter_map(|(k, v)| match v {
+                        serde_json::Value::Object(m)
+                            if m.keys().any(|ik| ik.trim().parse::<usize>().is_ok()) =>
+                        {
+                            Some(k.clone())
                         }
-                    } else if obj.len() == 1 {
-                        let only_key = obj.keys().next().cloned().unwrap_or_default();
-                        if let Some(inner) = obj.remove(&only_key) {
-                            match inner {
-                                serde_json::Value::Object(m) => obj = m,
-                                serde_json::Value::Array(arr) => {
-                                    let vals: Vec<Option<String>> = arr
-                                        .into_iter()
-                                        .map(|x| x.as_str().map(|s| s.to_string()))
-                                        .collect();
-                                    if vals.len() == expected {
-                                        return Ok(vals);
-                                    }
+                        _ => None,
+                    })
+                    .collect();
+                if nested_num_maps.len() == 1 {
+                    if let Some(serde_json::Value::Object(m)) = obj.remove(&nested_num_maps[0]) {
+                        obj = m;
+                    }
+                } else if obj.len() == 1 {
+                    let only_key = obj.keys().next().cloned().unwrap_or_default();
+                    if let Some(inner) = obj.remove(&only_key) {
+                        match inner {
+                            serde_json::Value::Object(m) => obj = m,
+                            serde_json::Value::Array(arr) => {
+                                let vals: Vec<Option<String>> = arr
+                                    .into_iter()
+                                    .map(|x| x.as_str().map(|s| s.to_string()))
+                                    .collect();
+                                if vals.len() == expected {
+                                    return Ok(vals);
                                 }
-                                other => {
-                                    obj.insert(only_key, other);
-                                }
+                            }
+                            other => {
+                                obj.insert(only_key, other);
                             }
                         }
                     }
                 }
-
-                let mut out = vec![None; expected];
-                let mut matched = 0usize;
-                let mut extra_num: Vec<(usize, String)> = Vec::new();
-                let mut all_str_vals: Vec<String> = Vec::new();
-
-                for (k, v) in &obj {
-                    let Some(txt) = extract_translation_str(v) else {
-                        continue;
-                    };
-                    all_str_vals.push(txt.clone());
-                    if let Ok(idx) = k.trim().parse::<usize>() {
-                        if idx < expected {
-                            out[idx] = Some(txt);
-                            matched += 1;
-                        } else {
-                            extra_num.push((idx, txt));
-                        }
-                    }
-                }
-                if matched > 0 {
-                    return Ok(out);
-                }
-                // 兼容非零起始编号（如 {"14": "...", "15": "...", "16": "..."}）
-                if extra_num.len() == expected {
-                    extra_num.sort_by_key(|(i, _)| *i);
-                    return Ok(extra_num.into_iter().map(|(_, t)| Some(t)).collect());
-                }
-                // 若返回了非数字键但条数恰好一致，按出现顺序兜底
-                if all_str_vals.len() == expected {
-                    return Ok(all_str_vals.into_iter().map(Some).collect());
-                }
-                return Err(format!(
-                    "译文字典键未匹配（期望 0..{expected}，样本={}）",
-                    truncate(&cleaned[s..=e], 180)
-                ));
             }
+
+            let mut out = vec![None; expected];
+            let mut matched = 0usize;
+            let mut extra_num: Vec<(usize, String)> = Vec::new();
+            let mut all_str_vals: Vec<String> = Vec::new();
+
+            for (k, v) in &obj {
+                let Some(txt) = extract_translation_str(v) else {
+                    continue;
+                };
+                all_str_vals.push(txt.clone());
+                if let Ok(idx) = k.trim().parse::<usize>() {
+                    if idx < expected {
+                        out[idx] = Some(txt);
+                        matched += 1;
+                    } else {
+                        extra_num.push((idx, txt));
+                    }
+                }
+            }
+            if matched > 0 {
+                return Ok(out);
+            }
+            // 兼容非零起始编号（如 {"14": "...", "15": "...", "16": "..."}）
+            if extra_num.len() == expected {
+                extra_num.sort_by_key(|(i, _)| *i);
+                return Ok(extra_num.into_iter().map(|(_, t)| Some(t)).collect());
+            }
+            // 若返回了非数字键但条数恰好一致，按出现顺序兜底
+            if all_str_vals.len() == expected {
+                return Ok(all_str_vals.into_iter().map(Some).collect());
+            }
+            return Err(format!(
+                "译文字典键未匹配（期望 0..{expected}，样本={}）",
+                truncate(slice, 180)
+            ));
         }
     }
     let arr = parse_batch_translations(&cleaned, expected)
         .map_err(|e| format!("{e}（样本={}）", truncate(&cleaned, 180)))?;
     Ok(arr.into_iter().map(Some).collect())
+}
+
+/// 当模型输出的 JSON 对象包含未转义内引号或尾部被截断时，按 `"digits": "value"` 边界抢救已完整输出的条目。
+fn extract_loose_kv_map(s: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        // 寻找 `"digits"` 键
+        if chars[i] != '"' {
+            i += 1;
+            continue;
+        }
+        let k_start = i + 1;
+        let mut j = k_start;
+        while j < n && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == k_start || j >= n || chars[j] != '"' {
+            i += 1;
+            continue;
+        }
+        let key: String = chars[k_start..j].iter().collect();
+        let mut p = j + 1;
+        while p < n && chars[p].is_whitespace() {
+            p += 1;
+        }
+        if p >= n || chars[p] != ':' {
+            i = j + 1;
+            continue;
+        }
+        p += 1;
+        while p < n && chars[p].is_whitespace() {
+            p += 1;
+        }
+        if p >= n || chars[p] != '"' {
+            i = p;
+            continue;
+        }
+        p += 1;
+        let mut val = String::new();
+        let mut closed = false;
+        while p < n {
+            let c = chars[p];
+            if c == '\\' && p + 1 < n {
+                match chars[p + 1] {
+                    'n' => val.push('\n'),
+                    'r' => val.push('\r'),
+                    't' => val.push('\t'),
+                    '"' => val.push('"'),
+                    '\\' => val.push('\\'),
+                    other => {
+                        val.push(other);
+                    }
+                }
+                p += 2;
+                continue;
+            }
+            if c == '"' {
+                // 仅当引号后紧跟空白 + (`,` 且其后像新键/结束，或 `}`，或文本结尾) 时视作值结束，避免被内嵌引号截断
+                let mut q = p + 1;
+                while q < n && chars[q].is_whitespace() {
+                    q += 1;
+                }
+                let looks_end = if q >= n || chars[q] == '}' {
+                    true
+                } else if chars[q] == ',' {
+                    let mut r = q + 1;
+                    while r < n && chars[r].is_whitespace() {
+                        r += 1;
+                    }
+                    r >= n || chars[r] == '}' || chars[r] == '"'
+                } else {
+                    false
+                };
+                if looks_end {
+                    closed = true;
+                    i = q;
+                    break;
+                }
+            }
+            val.push(c);
+            p += 1;
+        }
+        if closed {
+            map.insert(key, serde_json::Value::String(val));
+        } else {
+            break; // 尾部截断，停止扫描
+        }
+    }
+    map
 }
 
 /// 从字典值中提取译文字符串，兼容模型在长段落时偶尔返回的 `{"0": {"原文": "译文"}}`、`{"0": {"translation": "译文"}}` 或 `["译文"]`。
@@ -820,6 +1046,241 @@ fn parse_batch_translations(raw: &str, expected: usize) -> Result<Vec<String>, S
         return Err(format!("译文条数不匹配（期望 {expected}，实际 {}）", arr.len()));
     }
     Ok(arr)
+}
+
+/// 裁出单个干净气泡图像（无红框/编号干扰）并按需放大，提升韩文/日文/艺术字视觉识读准确率。
+fn crop_bubble_frame(
+    frame: &crate::capture::Frame,
+    b: &crate::ocr::blocks::TextBlock,
+    origin_x: i32,
+    origin_y: i32,
+) -> Option<crate::capture::Frame> {
+    let pad = 8i32;
+    let x0 = (b.left - origin_x - pad).clamp(0, frame.width - 1);
+    let y0 = (b.top - origin_y - pad).clamp(0, frame.height - 1);
+    let x1 = (b.right - origin_x + pad).clamp(x0 + 1, frame.width);
+    let y1 = (b.bottom - origin_y + pad).clamp(y0 + 1, frame.height);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw < 4 || ch < 4 {
+        return None;
+    }
+    let bytes = crate::capture::checked_bgra_len(cw, ch)?;
+    let mut bgra = vec![0u8; bytes];
+    let src_stride = (frame.width * 4) as usize;
+    let dst_stride = (cw * 4) as usize;
+    for row in 0..ch {
+        let s_off = ((y0 + row) as usize) * src_stride + (x0 as usize) * 4;
+        let d_off = (row as usize) * dst_stride;
+        bgra[d_off..d_off + dst_stride].copy_from_slice(&frame.bgra[s_off..s_off + dst_stride]);
+    }
+    let crop = crate::capture::Frame {
+        width: cw,
+        height: ch,
+        bgra,
+    };
+    let max_side = cw.max(ch) as f32;
+    let scale = if ch < 96 {
+        (96.0 / ch as f32).min(2.5).min(1024.0 / max_side)
+    } else {
+        1.0
+    };
+    if scale > 1.05 {
+        Some(crop.upscale(scale))
+    } else {
+        Some(crop)
+    }
+}
+
+/// 解析「先转录再翻译」的 `{"src": "...", "zh": "..."}` 响应。
+fn parse_src_zh_pair(raw: &str) -> Result<(String, String), String> {
+    let cleaned = strip_code_fence(raw);
+    let s = cleaned.find('{').ok_or_else(|| format!("缺少 JSON 对象: {}", truncate(&cleaned, 120)))?;
+    let slice = match cleaned.rfind('}') {
+        Some(e) if e > s => &cleaned[s..=e],
+        _ => &cleaned[s..],
+    };
+    let fixed = repair_loose_json(slice);
+    let val = serde_json::from_str::<serde_json::Value>(&fixed)
+        .or_else(|_| {
+            serde_json::Deserializer::from_str(&fixed)
+                .into_iter::<serde_json::Value>()
+                .next()
+                .ok_or_else(|| serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, "empty")))?
+        })
+        .map_err(|e| format!("视觉 JSON 解析失败: {e}（样本={}）", truncate(slice, 120)))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "视觉响应不是 JSON 对象".to_string())?;
+    let src = obj
+        .get("src")
+        .or_else(|| obj.get("original"))
+        .or_else(|| obj.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let zh = obj
+        .get("zh")
+        .or_else(|| obj.get("translation"))
+        .or_else(|| obj.get("translated"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok((src, zh))
+}
+
+pub struct SomTranslateResult {
+    pub texts: Vec<String>,
+    pub omitted: usize,
+    pub hangul_guarded: usize,
+}
+
+/// 逐气泡干净裁剪 + 「先原样抄录再翻译」视觉直译兜底（替代易幻觉的红框角标 SoM 整图调用）。
+/// 利用 DBNet 像素级框逐个送审（2 路并发），显著抑制小视觉模型幻觉；
+/// 对实测韩文必幻觉的弱模型（`glm-4v-flash`）主动拦截韩文气泡，宁可留白也不贴伪造台词。
+pub fn translate_image_som_blocks(
+    cfg: &crate::core::config::Config,
+    frame: &crate::capture::Frame,
+    blocks: &[crate::ocr::blocks::TextBlock],
+    origin_x: i32,
+    origin_y: i32,
+    target: &str,
+) -> Result<SomTranslateResult, String> {
+    if blocks.is_empty() {
+        return Ok(SomTranslateResult {
+            texts: Vec::new(),
+            omitted: 0,
+            hangul_guarded: 0,
+        });
+    }
+    if !available(cfg) && !is_local_endpoint(&cfg.ai_base_url) {
+        return Err("未配置视觉大模型 API Key".into());
+    }
+    let url = format!("{}/chat/completions", cfg.ai_base_url.trim().trim_end_matches('/'));
+    let model = cfg.ai_model.trim();
+    let weak_hangul_model = model.to_ascii_lowercase().contains("glm-4v-flash");
+    let api_key = cfg.ai_api_key.trim();
+    let target_name = if target == "en" { "English" } else { "简体中文" };
+    let prompt = format!(
+        "请严格按照两步处理这张裁切好的气泡/段落小图：\n\
+         1. 先逐字原样抄录图中真实可见的全部文字（韩文、日文、英文或中文）到 \"src\"；不要改写，不要补充图里没有的词。\n\
+         2. 再把 \"src\" 忠实自然地翻译成{target_name}到 \"zh\"（漫画台词保持口语，严禁编造图里不存在的对话或语气词）。\n\
+         若图中已是{target_name}、纯编号/EP 标记/水印/无有效文字，则 \"zh\" 填空字符串 \"\"。\n\
+         仅返回合法 JSON 对象：{{\"src\": \"...\", \"zh\": \"...\"}}，不要解释。"
+    );
+
+    let mut out = vec![String::new(); blocks.len()];
+    let mut omitted = 0usize;
+    let mut hangul_guarded = 0usize;
+    let mut any_ok = false;
+    let mut first_err: Option<String> = None;
+
+    const MAX_WORKERS: usize = 2;
+    for chunk in blocks.iter().enumerate().collect::<Vec<_>>().chunks(MAX_WORKERS) {
+        let mut results: Vec<(usize, Result<(String, String), String>)> = Vec::with_capacity(chunk.len());
+        std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|&(idx, blk)| {
+                    let u = url.as_str();
+                    let p = prompt.as_str();
+                    s.spawn(move || {
+                        let Some(crop) = crop_bubble_frame(frame, blk, origin_x, origin_y) else {
+                            return (idx, Ok((String::new(), String::new())));
+                        };
+                        let data_url = match encode_data_url(&crop) {
+                            Ok(d) => d,
+                            Err(e) => return (idx, Err(e)),
+                        };
+                        let body = serde_json::json!({
+                            "model": model,
+                            "temperature": 0.0,
+                            "messages": [{
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": p},
+                                    {"type": "image_url", "image_url": {"url": data_url, "detail": "high"}}
+                                ]
+                            }]
+                        });
+                        let mut req = ureq::post(u)
+                            .set("Content-Type", "application/json")
+                            .timeout(std::time::Duration::from_secs(45));
+                        if !api_key.is_empty() {
+                            req = req.set("Authorization", &format!("Bearer {api_key}"));
+                        }
+                        let resp = match req.send_json(&body) {
+                            Ok(r) => r,
+                            Err(ureq::Error::Status(code, r)) => {
+                                let txt = r.into_string().unwrap_or_default();
+                                return (idx, Err(format!("视觉翻译接口返回 {code}: {}", truncate(&txt, 120))));
+                            }
+                            Err(other) => return (idx, Err(format!("视觉翻译请求失败: {other}"))),
+                        };
+                        let parsed: ChatResponse = match resp.into_json() {
+                            Ok(v) => v,
+                            Err(e) => return (idx, Err(format!("读取视觉响应失败: {e}"))),
+                        };
+                        let raw_out = parsed
+                            .choices
+                            .and_then(|c| c.into_iter().next())
+                            .and_then(|c| c.message)
+                            .and_then(|m| m.content)
+                            .unwrap_or_default();
+                        (idx, parse_src_zh_pair(&raw_out))
+                    })
+                })
+                .collect();
+            for h in handles {
+                if let Ok(item) = h.join() {
+                    results.push(item);
+                }
+            }
+        });
+        for (idx, res) in results {
+            match res {
+                Ok((src, zh)) => {
+                    any_ok = true;
+                    crate::core::log::log(&format!(
+                        "som[{idx}] src=\"{}\" -> zh=\"{}\"",
+                        truncate(&src, 60),
+                        truncate(&zh, 60)
+                    ));
+                    if weak_hangul_model && crate::ocr::blocks::has_hangul(&src) {
+                        hangul_guarded += 1;
+                        crate::core::log::log(&format!(
+                            "som[{idx}] skipped hangul on weak model={model} (hallucination guard)"
+                        ));
+                        continue;
+                    }
+                    if !src.trim().is_empty()
+                        && !zh.trim().is_empty()
+                        && !crate::ocr::blocks::is_unchanged_translation(&src, &zh)
+                    {
+                        out[idx] = zh;
+                    }
+                }
+                Err(e) => {
+                    omitted += 1;
+                    crate::core::log::log(&format!("som[{idx}] failed: {e}"));
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    if !any_ok {
+        return Err(first_err.unwrap_or_else(|| "视觉逐框翻译失败".into()));
+    }
+    Ok(SomTranslateResult {
+        texts: out,
+        omitted,
+        hangul_guarded,
+    })
 }
 
 /// 把 BGRA 像素编码成 PNG，再转 base64 data URL。
@@ -1022,5 +1483,52 @@ mod tests {
         .unwrap();
         assert_eq!(echoed[0].as_deref(), Some("主流序列转导模型..."));
         assert_eq!(echoed[1].as_deref(), Some("同等贡献。"));
+    }
+
+    #[test]
+    fn indexed_object_parser_recovers_dirty_json_and_reports_real_error() {
+        // JSON 后紧跟含 `}` 的说明文字
+        let trailing = parse_indexed_translations(
+            "{\"0\": \"第一段\", \"1\": \"第二段\"}\n注意：保留了占位符 {0}。",
+            2,
+        )
+        .unwrap();
+        assert_eq!(trailing[0].as_deref(), Some("第一段"));
+        assert_eq!(trailing[1].as_deref(), Some("第二段"));
+
+        // 内嵌未转义引号 + 尾部截断：抢救已完整输出的条目，不丢光整批
+        let dirty = parse_indexed_translations(
+            "{\"0\": \"他说道 \"你好\" 然后离开\", \"1\": \"第二条\", \"2\": \"未完",
+            3,
+        )
+        .unwrap();
+        assert_eq!(dirty[0].as_deref(), Some("他说道 \"你好\" 然后离开"));
+        assert_eq!(dirty[1].as_deref(), Some("第二条"));
+        assert_eq!(dirty[2], None);
+
+        // 完全损坏的对象应报错对象解析失败，而不是误回退成数组错误 "expected a sequence"
+        let err = parse_indexed_translations("{ not json at all }", 2).unwrap_err();
+        assert!(err.contains("JSON 对象解析失败"), "unexpected err: {err}");
+        assert!(!err.contains("expected a sequence"), "misleading fallback err: {err}");
+    }
+
+    #[test]
+    fn src_zh_pair_parser_handles_fenced_and_prose() {
+        let (s, z) = parse_src_zh_pair("```json\n{\"src\": \"잠깐만!\", \"zh\": \"等一下！\"}\n```").unwrap();
+        assert_eq!(s, "잠깐만!");
+        assert_eq!(z, "等一下！");
+
+        let (s2, z2) = parse_src_zh_pair("结果如下：{\"src\": \"EP.12\", \"zh\": \"\"} 完毕").unwrap();
+        assert_eq!(s2, "EP.12");
+        assert_eq!(z2, "");
+
+        assert!(looks_like_echoed_prose(
+            "Modern sequence models incur quadratic cost when processing ultra-long inputs.",
+            "Modern sequence models incur quadratic cost when processing ultra-long inputs."
+        ));
+        assert!(!looks_like_echoed_prose("Attention Is All You Need", "Attention Is All You Need"));
+        assert!(!looks_like_echoed_prose("Ashish Vaswani Google Brain", "Ashish Vaswani Google Brain"));
+        assert!(!looks_like_echoed_prose("Google Research", "Google Research"));
+        assert!(!looks_like_echoed_prose("Abstract", "摘要"));
     }
 }

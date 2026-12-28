@@ -46,6 +46,8 @@ pub struct RawOcrOutput {
     pub low_char_ratio: f32,
     /// 保留行中最低单行平均置信度（无保留行时为 0.0）
     pub min_line_conf: f32,
+    /// DBNet 检测到的原始文本框（截图局部像素坐标 `[l, t, r, b]`），供低召回/韩漫场景做 SoM 视觉直译
+    pub det_boxes: Vec<[f32; 4]>,
 }
 
 /// 识别质量评估结果。

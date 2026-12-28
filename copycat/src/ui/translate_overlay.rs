@@ -638,11 +638,33 @@ unsafe fn render_capsule(cap: HWND, show_win: bool) {
     let font_px = dpi_scale(cap, 12);
     let flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
     let fg = [242, 246, 252];
+    let auto_armed = is_auto_lock_armed();
+    if auto_armed {
+        // 左侧圆点提示 Smart Lock 自动跟翻已武装（点击 × 或按 Esc 即可撤防）
+        let dr = dpi_scale(cap, 3).max(2) as f32;
+        let dcx = dpi_scale(cap, 13) as f32;
+        let dcy = (ch as f32) * 0.5;
+        let dy0 = (dcy - dr - 1.0).max(0.0) as i32;
+        let dy1 = (dcy + dr + 2.0).min(ch as f32) as i32;
+        let dx0 = (dcx - dr - 1.0).max(0.0) as i32;
+        let dx1 = (dcx + dr + 2.0).min(cw as f32) as i32;
+        for y in dy0..dy1 {
+            for x in dx0..dx1 {
+                let dist = ((x as f32 + 0.5 - dcx).powi(2) + (y as f32 + 0.5 - dcy).powi(2)).sqrt();
+                let cov = (dr + 0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.01 {
+                    let off = ((y * cw + x) * 4) as usize;
+                    blend_premul(&mut canvas[off..off + 4], [52, 211, 153], (245.0 * cov) as u8);
+                }
+            }
+        }
+    }
+    let left_text_x = if auto_armed { dpi_scale(cap, 16) } else { 2 };
     draw_text_onto_canvas(
         canvas,
         cw,
         ch,
-        RECT { left: 2, top: 0, right: x1, bottom: ch },
+        RECT { left: left_text_x, top: 0, right: x1, bottom: ch },
         if show_orig { "看译文" } else { "看原文" },
         fg,
         font_px,
@@ -1061,6 +1083,11 @@ pub fn arm_auto_lock(
     crate::core::log::log(&format!(
         "auto-translate lock armed rect=({x},{y},{w},{h}) src={source_hwnd}"
     ));
+}
+
+/// 判断 Smart Lock 自动翻译当前是否处于已锁定武装状态。
+pub fn is_auto_lock_armed() -> bool {
+    AUTO_LOCK.lock().ok().and_then(|g| g.as_ref().map(|_| ())).is_some()
 }
 
 pub fn update_auto_lock_fp(fp: Option<[u8; 64]>) {

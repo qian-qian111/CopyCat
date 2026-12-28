@@ -4,7 +4,29 @@
 
 ---
 
-## [v1.2.0] - 2026-12-27（本地已验证 · 未推送）
+## [v1.3.0] - 2026-12-28（本地已验证 · 未推送）
+- **新增 / 优化**：
+  - **日漫竖排气泡与多语种直译**（`ocr/types.rs` / `ocr/native/mod.rs` / `ocr/blocks.rs`）：
+    - `RawOcrOutput` 透传 DBNet 原始检测框 `det_boxes`；
+    - `blocks.rs` 新增 `has_kana()`、`has_hangul()`、`is_heading_line()`、`is_vertical_line()` 与 `build_blocks_from_det_boxes()`；
+    - 竖排漫画列按日漫规范**从右向左（RTL）**聚合成气泡并按列宽估算字号，横排正文行距阈值适度放宽至 `0.68 * line_h`，`target="zh"` 允许假名与韩文直通翻译。
+  - **双栏学术论文 + 通栏图表 XY-Cut 拆分**（`ocr/native/det.rs`）：
+    - 新增 `split_horizontal_band()` 水平空白带回退切分（并将递归深度上限由 `3` 调至 `4`），避免通栏 `Figure` 框阻断垂直列沟槽导致双栏行交错；实测 `paper_2col` 由 `29` 碎片行收敛至 `15` 个完整段落，API 耗时 `16.2s → 5.38s`（`omitted=0`）。
+  - **翻译协议容错与小模型防回显/术语优化**（`ocr/ai.rs` / `pipeline.rs`）：
+    - `TRANS_PROMPT_VER` 升至 `p5`，精简指令消除 `glm-4v-flash` 在标题/作者后的英文复制惯性，补充 `looks_like_echoed_prose()` 长正文回显单次补译；
+    - 修复 `parse_indexed_translations()` 在字典解析失败时误回退数组报错（`expected a sequence`）的问题，新增尾部说明容错与 `extract_loose_kv_map()` 脏 JSON/截断抢救；
+    - 低召回兜底升级为**逐气泡干净裁剪 + 「先原样抄录再翻译」JSON（2 路并发、`temp=0.0`）**并记录 `som[i] src -> zh` 日志；实锤 `glm-4v-flash` 无法可靠读取韩文（易编造台词）后新增 `hangul_guarded` 幻觉拦截与诚实提示（建议换用 `qwen-vl` / `gpt-4o` / `glm-4v-plus`）。
+  - **控制胶囊自动状态提示**（`ui/translate_overlay.rs` / `pipeline.rs`）：先武装 Smart Lock 再 `show()`，胶囊首帧左侧亮起翡翠绿圆点指示自动跟翻已就绪。
+- **未添加离线翻译模型**：按计划保留在线/本地 Ollama OpenAI 兼容接口，暂不内置离线翻译权重。
+- **验证（全部通过）**：`copycat` **`68` 单测** + `launcher`/`installer` **`4+4` 单测**（0 警告）+ `node --check main.js` + **`20` 用例 OCR 回归（`--release`，20/20 `drop=0`，`2.68s`）** + **`23/23` E2E** + **4 场景真实压力测试**（`jp_manga` `6/6` `1.89s`、`paper_2col` `12/13` `5.38s`、`dense_stress` `6/6` `5.22s`、`kr_manhwa` `hangul_guarded=3` 零幻觉且 `EP.12` 正常译出）。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`8ce03104c009670bd3dfd8c6a4dd918b7ef37a04d8df35854d94a4bcf267c9fd`
+  - `CopyCat-Setup.exe`：`453384e6f8fb9bc32fd7cb07358b107c7e734d0f9d0aa5127e3203b0a8958fb1`
+  - Payload `CCPAYL2`：`d92084d491cc8c083bb6da7ddf25715c626f4b597ee663ca7dd4cbc3b3cbc007`
+
+---
+
+## [v1.2.0] - 2026-12-27（GitHub Latest）
 - **新增（第二期：公式/引用占位符保护 + Smart Lock 自动翻译）**：
   - **占位符保护**（`blocks.rs` + `ai.rs`）：发送翻译前自动将 LaTeX 公式（`$$...$$` 与非货币行内 `$...$`）、行内代码（`` `...` ``）、URL 及数字引用编号（如 `[12, 13]` / `[3-5]`）替换为惰性 `⟦0⟧`..`⟦n⟧`；译回后还原（兼容 `⟦ 0 ⟧` 空格抖动），缺失占位符时记录告警且不写入 LRU 缓存；缓存协议升至 `p3`。
   - **Smart Lock 自动翻译（滚停防抖，默认关闭）**（`config.rs` / `capture/mod.rs` / `pipeline.rs` / `translate_overlay.rs` / `app.rs`）：

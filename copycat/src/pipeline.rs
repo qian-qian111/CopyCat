@@ -160,9 +160,9 @@ fn run_translate_overlay(
 
     // 默认直接走 OCR（避免网页 DOM 文本抢跑，专注图片内文字）
     let t_ocr = std::time::Instant::now();
-    let (raw_lines, det_boxes, dropped_low) = if paddle::available() {
+    let (raw_lines, det_boxes, dropped_low, det_rects) = if paddle::available() {
         match paddle::recognize_raw(&frame) {
-            Ok(raw) => (raw.lines, raw.total_boxes, raw.dropped_low_conf),
+            Ok(raw) => (raw.lines, raw.total_boxes, raw.dropped_low_conf, raw.det_boxes),
             Err(e) => {
                 log::log(&format!("translate overlay paddle failed: {e}"));
                 toast::show(&format!("✕ OCR: {}", truncate(&e, 36)), false, cx, cy, 2400);
@@ -186,8 +186,9 @@ fn run_translate_overlay(
                         conf: 0.85,
                     })
                     .collect();
+                let rects: Vec<[f32; 4]> = ls.iter().map(|l| [l.left, l.top, l.right, l.bottom]).collect();
                 let n = ls.len();
-                (ls, n, 0)
+                (ls, n, 0, rects)
             }
             Err(e) => {
                 toast::show(&format!("✕ OCR: {}", truncate(&e, 36)), false, cx, cy, 2400);
@@ -199,10 +200,6 @@ fn run_translate_overlay(
 
     let mut blks = blocks::build_blocks(&raw_lines, &frame, x, y);
     let total_blocks = blks.len();
-    if total_blocks == 0 {
-        toast::show("✕ 图片里没识别到文字", false, cx, cy, 1800);
-        return;
-    }
 
     // 预过滤邮箱/URL/纯数字/符号/已是中文的段落，减少 Token 与冗余贴纸
     let mut send_indices: Vec<usize> = Vec::new();
@@ -214,8 +211,80 @@ fn run_translate_overlay(
         }
     }
     let filtered_out = total_blocks - send_indices.len();
+
+    // 低召回智能兜底（如韩漫 / 艺术字）：DBNet 检测到了框但本地词表认不出大量行时，
+    // 改走 Set-of-Mark（SoM）视觉大模型直接读图翻译，复用 DBNet 像素级精确坐标（零额外本地模型）
+    let low_recall_for_som = !det_rects.is_empty()
+        && det_boxes >= 2
+        && ((dropped_low >= 2 && dropped_low * 2 >= det_boxes)
+            || raw_lines.is_empty()
+            || (det_boxes >= 4 && raw_lines.len() * 2 < det_boxes)
+            || (send_texts.is_empty() && dropped_low >= 1));
+    if low_recall_for_som && (ai::available(&c) || ai::is_local_endpoint(&c.ai_base_url)) {
+        let mut som_blks = blocks::build_blocks_from_det_boxes(&det_rects, &frame, x, y);
+        if !som_blks.is_empty() {
+            let t_api = std::time::Instant::now();
+            match ai::translate_image_som_blocks(&c, &frame, &som_blks, x, y, "zh") {
+                Ok(som_res) => {
+                    let api_ms = t_api.elapsed().as_millis();
+                    for (b, tr) in som_blks.iter_mut().zip(som_res.texts.into_iter()) {
+                        b.translated = tr;
+                    }
+                    toast::hide();
+                    let sample: Vec<String> = som_blks
+                        .iter()
+                        .filter(|b| !b.translated.trim().is_empty())
+                        .take(3)
+                        .map(|b| truncate(&b.translated, 24))
+                        .collect();
+                    let fp = capture::frame_fingerprint(&frame);
+                    if c.auto_translate {
+                        if is_auto {
+                            translate_overlay::update_auto_lock_fp(fp);
+                        } else {
+                            translate_overlay::arm_auto_lock(x, y, ww, hh, bind_hwnd, bind_rect, init_fg, fp);
+                        }
+                    }
+                    let (rendered, unchanged) = translate_overlay::show(
+                        x, y, ww, hh, som_blks, bind_hwnd, bind_rect, init_fg,
+                    );
+                    log::log(&format!(
+                        "translate overlay vlm-som ok (auto={is_auto}): det={det_boxes} dropped={dropped_low} lines={} omitted={} hangul_guarded={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",
+                        raw_lines.len(), som_res.omitted, som_res.hangul_guarded, c.ai_model
+                    ));
+                    if !sample.is_empty() {
+                        log::log(&format!("translate sample: {}", sample.join(" | ")));
+                    }
+                    if som_res.hangul_guarded > 0 && !is_auto {
+                        toast::show(
+                            "检测到韩文：glm-4v-flash 韩文易误识已拦截，请换用 qwen-vl / gpt-4o / glm-4v-plus",
+                            false,
+                            cx,
+                            cy,
+                            3600,
+                        );
+                    } else if rendered == 0 && !is_auto {
+                        toast::show("未检测到需翻译的外文气泡", true, cx, cy, 1800);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    log::log(&format!("translate overlay vlm-som failed, falling back: {e}"));
+                }
+            }
+        }
+    }
+
+    if total_blocks == 0 {
+        if !is_auto {
+            toast::show("✕ 图片里没识别到文字", false, cx, cy, 1800);
+        }
+        return;
+    }
     if send_texts.is_empty() {
-        toast::show("未检测到需要翻译的外文段落", true, cx, cy, 1800);
+        if !is_auto {
+            toast::show("未检测到需要翻译的外文段落", true, cx, cy, 1800);
+        }
         log::log(&format!(
             "translate overlay skipped all: total={total_blocks} filtered={filtered_out} cap={cap_ms}ms ocr={ocr_ms}ms"
         ));
@@ -230,6 +299,14 @@ fn run_translate_overlay(
                 blks[idx].translated = tr;
             }
             toast::hide();
+            // 先更新 Smart Lock 状态再 show()，使控制胶囊首帧即亮起「自动」绿点
+            if c.auto_translate {
+                if is_auto {
+                    translate_overlay::update_auto_lock_fp(fp);
+                } else {
+                    translate_overlay::arm_auto_lock(x, y, ww, hh, bind_hwnd, bind_rect, init_fg, fp);
+                }
+            }
             // 打印最多 3 条样本方便排查「未翻译/过度翻译」
             let sample: Vec<String> = blks
                 .iter()
@@ -251,14 +328,6 @@ fn run_translate_overlay(
                 "translate overlay ok (auto={is_auto}): det={det_boxes} dropped={dropped_low} total={total_blocks} filtered={filtered_out} sent={} omitted={} cache={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",
                 res.sent_count, res.omitted_count, res.cache_hits, res.model
             ));
-            // 无论本次是手动触发还是自动重译，只要开启 auto_translate 就保持 Smart Lock 锁定并更新指纹
-            if c.auto_translate {
-                if is_auto {
-                    translate_overlay::update_auto_lock_fp(fp);
-                } else {
-                    translate_overlay::arm_auto_lock(x, y, ww, hh, bind_hwnd, bind_rect, init_fg, fp);
-                }
-            }
             if !sample.is_empty() {
                 log::log(&format!("translate sample: {}", sample.join(" | ")));
             }

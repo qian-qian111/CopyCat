@@ -366,7 +366,7 @@ pub(crate) fn order_lines_layout(boxes: Vec<DetBox>) -> (Vec<DetBox>, bool) {
 }
 
 fn xy_order(boxes: Vec<DetBox>, depth: usize, multi_flag: &mut bool) -> Vec<DetBox> {
-    if boxes.len() < 6 || depth >= 3 {
+    if boxes.len() < 6 || depth >= 4 {
         return order_lines_simple(boxes);
     }
     let min_x = boxes.iter().map(|b| b.box4[0]).fold(f32::INFINITY, f32::min);
@@ -484,6 +484,12 @@ fn xy_order(boxes: Vec<DetBox>, depth: usize, multi_flag: &mut bool) -> Vec<DetB
     }
 
     let Some((_, split_x)) = best_gap else {
+        // 垂直分栏失败时，尝试按大水平空白带拆分（例如论文上方双栏正文 + 下方通栏 Figure/页脚），再递归做 XY-Cut
+        if let Some((top_band, bot_band)) = split_horizontal_band(&boxes, med_h) {
+            let mut out = xy_order(top_band, depth + 1, multi_flag);
+            out.extend(xy_order(bot_band, depth + 1, multi_flag));
+            return out;
+        }
         return order_lines_simple(boxes);
     };
 
@@ -532,6 +538,64 @@ fn xy_order(boxes: Vec<DetBox>, depth: usize, multi_flag: &mut bool) -> Vec<DetB
     out.extend(xy_order(right_col, depth + 1, multi_flag));
     out.extend(order_lines_simple(footers));
     out
+}
+
+/// 寻找最宽的纯空白水平带（至少 `max(med_h * 2.0, 20.0)`），将通栏图表/页脚与双栏正文区干净切开。
+fn split_horizontal_band(boxes: &[DetBox], med_h: f32) -> Option<(Vec<DetBox>, Vec<DetBox>)> {
+    if boxes.len() < 6 {
+        return None;
+    }
+    let min_y = boxes.iter().map(|b| b.box4[1]).fold(f32::INFINITY, f32::min);
+    let max_y = boxes.iter().map(|b| b.box4[3]).fold(f32::NEG_INFINITY, f32::max);
+    let total_h = (max_y - min_y).max(1.0);
+    const BINS: usize = 256;
+    let mut occ = [0usize; BINS];
+    for b in boxes {
+        let y0 = (((b.box4[1] - min_y) / total_h) * (BINS - 1) as f32).clamp(0.0, (BINS - 1) as f32) as usize;
+        let y1 = (((b.box4[3] - min_y) / total_h) * (BINS - 1) as f32).clamp(0.0, (BINS - 1) as f32) as usize;
+        for slot in &mut occ[y0..=y1] {
+            *slot += 1;
+        }
+    }
+    let min_gap_px = (med_h * 2.0).max(20.0);
+    let mut best: Option<(f32, f32)> = None;
+    let mut i = 0usize;
+    while i < BINS {
+        if occ[i] > 0 {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < BINS && occ[i] == 0 {
+            i += 1;
+        }
+        let e = i;
+        if s == 0 || e >= BINS {
+            continue;
+        }
+        let gy0 = min_y + (s as f32 / (BINS - 1) as f32) * total_h;
+        let gy1 = min_y + (e as f32 / (BINS - 1) as f32) * total_h;
+        let gap_px = gy1 - gy0;
+        if gap_px >= min_gap_px {
+            let split_y = (gy0 + gy1) * 0.5;
+            let top_cnt = boxes.iter().filter(|b| (b.box4[1] + b.box4[3]) * 0.5 < split_y).count();
+            let bot_cnt = boxes.len() - top_cnt;
+            if top_cnt >= 2 && bot_cnt >= 2 && best.map_or(true, |(bg, _)| gap_px > bg) {
+                best = Some((gap_px, split_y));
+            }
+        }
+    }
+    let (_, split_y) = best?;
+    let mut top = Vec::new();
+    let mut bot = Vec::new();
+    for b in boxes {
+        if (b.box4[1] + b.box4[3]) * 0.5 < split_y {
+            top.push(b.clone());
+        } else {
+            bot.push(b.clone());
+        }
+    }
+    Some((top, bot))
 }
 
 fn order_lines_simple(mut boxes: Vec<DetBox>) -> Vec<DetBox> {
@@ -615,6 +679,44 @@ mod tests {
         assert!((ord[0].box4[1] - 10.0).abs() < 1.0, "header first");
         assert!(ord[1].box4[0] < 100.0 && ord[2].box4[0] < 100.0 && ord[3].box4[0] < 100.0);
         assert!(ord[4].box4[0] > 400.0 && ord[5].box4[0] > 400.0 && ord[6].box4[0] > 400.0);
+    }
+
+    #[test]
+    fn two_column_document_with_full_width_figure_splits_cleanly() {
+        let mut boxes = vec![
+            mk(180.0, 20.0, 780.0, 46.0), // title
+            mk(220.0, 60.0, 720.0, 78.0), // authors
+        ];
+        // left column (5 lines)
+        for i in 0..5 {
+            let y = 128.0 + i as f32 * 26.0;
+            boxes.push(mk(40.0, y, 380.0, y + 16.0));
+        }
+        // right column (5 lines)
+        for i in 0..5 {
+            let y = 128.0 + i as f32 * 26.0;
+            boxes.push(mk(515.0, y, 860.0, y + 16.0));
+        }
+        // full-width dark figure box text lines sitting below columns (previously blocked vertical split)
+        boxes.push(mk(70.0, 470.0, 620.0, 490.0));
+        boxes.push(mk(70.0, 512.0, 590.0, 530.0));
+        boxes.push(mk(70.0, 548.0, 640.0, 566.0));
+        // footer metadata
+        boxes.push(mk(40.0, 618.0, 480.0, 636.0));
+        boxes.push(mk(40.0, 642.0, 540.0, 660.0));
+
+        let (ord, multi) = order_lines_layout(boxes);
+        assert!(multi, "expected multi-column detection even with full-width Figure box below");
+        assert!((ord[0].box4[1] - 20.0).abs() < 1.0, "title first");
+        assert!((ord[1].box4[1] - 60.0).abs() < 1.0, "authors second");
+        // All 5 left-column lines must precede all 5 right-column lines
+        for k in 2..7 {
+            assert!(ord[k].box4[0] < 100.0, "expected left col at idx {k}, got {:?}", ord[k].box4);
+        }
+        for k in 7..12 {
+            assert!(ord[k].box4[0] > 500.0, "expected right col at idx {k}, got {:?}", ord[k].box4);
+        }
+        assert!((ord[12].box4[1] - 470.0).abs() < 1.0, "Figure 1 follows columns");
     }
 
     #[test]

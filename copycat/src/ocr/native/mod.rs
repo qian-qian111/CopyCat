@@ -630,6 +630,7 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
         multi_column: det_res.multi_column,
         low_char_ratio,
         min_line_conf: eff_min_line_conf,
+        det_boxes: line_boxes,
     })
 }
 

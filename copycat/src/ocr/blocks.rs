@@ -115,6 +115,96 @@ pub fn restore_tokens(translated: &str, tokens: &[String]) -> (String, usize) {
     (out, missing)
 }
 
+/// 文本是否包含日文平假名或片假名。
+pub fn has_kana(s: &str) -> bool {
+    s.chars().any(|c| {
+        ('\u{3040}'..='\u{309F}').contains(&c) || ('\u{30A0}'..='\u{30FF}').contains(&c)
+    })
+}
+
+/// 文本是否包含韩文音节或字母（Hangul）。
+pub fn has_hangul(s: &str) -> bool {
+    s.chars().any(|c| {
+        ('\u{AC00}'..='\u{D7AF}').contains(&c)
+            || ('\u{1100}'..='\u{11FF}').contains(&c)
+            || ('\u{3130}'..='\u{318F}').contains(&c)
+    })
+}
+
+/// 判断行是否像章节/图表标题（如 `Abstract`、`1. Method Overview`、`Figure 1: ...`），避免与下文正文粘连。
+fn is_heading_line(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.chars().count() > 52 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "abstract" | "introduction" | "conclusion" | "conclusions" | "references" | "appendix" | "limitations" | "results" | "method" | "methods"
+    ) {
+        return true;
+    }
+    if low.starts_with("figure ")
+        || low.starts_with("fig. ")
+        || low.starts_with("fig ")
+        || low.starts_with("table ")
+    {
+        return true;
+    }
+    // 编号章节头（如 `1. Method Overview`、`2.3 Experiments`），不以句号结尾
+    let bytes = t.as_bytes();
+    if !t.ends_with('.') && bytes.first().is_some_and(|b| b.is_ascii_digit()) {
+        if let Some(sp) = t.find(' ') {
+            let prefix = &t[..sp];
+            if prefix.len() <= 6
+                && prefix.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && t.chars().count() <= 42
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_vertical_line(l: &PLine) -> bool {
+    let w = (l.right - l.left).max(1.0);
+    let h = (l.bottom - l.top).max(1.0);
+    h > w * 1.45 && h >= 24.0 && w <= 72.0
+}
+
+/// 将 `det_boxes`（DBNet 原始像素框 `[l, t, r, b]`）合并为适合 Set-of-Mark 视觉直译的段落/气泡 `TextBlock`。
+/// 当本地 OCR 因词表不支持（如韩漫）导致大量丢框时使用，`text` 留空由视觉大模型直接识读并翻译。
+pub fn build_blocks_from_det_boxes(
+    det_boxes: &[[f32; 4]],
+    frame: &Frame,
+    origin_x: i32,
+    origin_y: i32,
+) -> Vec<TextBlock> {
+    if det_boxes.is_empty() || frame.width <= 0 || frame.height <= 0 {
+        return Vec::new();
+    }
+    let pseudo: Vec<PLine> = det_boxes
+        .iter()
+        .filter(|b| b[2] > b[0] + 2.0 && b[3] > b[1] + 2.0)
+        .map(|b| PLine {
+            text: "\u{25A1}".to_string(),
+            left: b[0],
+            top: b[1],
+            right: b[2],
+            bottom: b[3],
+            conf: 1.0,
+        })
+        .collect();
+    let mut blks = build_blocks(&pseudo, frame, origin_x, origin_y);
+    for b in &mut blks {
+        b.text.clear();
+    }
+    blks.truncate(24);
+    blks
+}
+
 /// 文本是否包含中日韩汉字（简体/繁体/扩展 A）。
 pub fn has_cjk(s: &str) -> bool {
     s.chars()
@@ -166,6 +256,8 @@ fn is_contact_or_url_line(s: &str) -> bool {
 }
 
 /// 将 `recognize_raw` 输出的 `PLine`（图像局部坐标）聚合成段落级 `TextBlock`（屏幕物理像素坐标）。
+/// - 竖排漫画列（`h > w * 1.45`）：按气泡相邻性聚合，并按日漫规范**从右向左**拼接文本、以列宽估算字号；
+/// - 横排正文（学术双栏 / 网页）：对同类正文放宽行距至 `0.68 * line_h`，同时保持元数据/标题/邮箱/URL 独立分块。
 pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32) -> Vec<TextBlock> {
     if lines.is_empty() || frame.width <= 0 || frame.height <= 0 {
         return Vec::new();
@@ -184,20 +276,97 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
         text: String,
     }
 
-    let mut groups: Vec<Group> = Vec::new();
+    let mut vert_lines: Vec<&PLine> = Vec::new();
+    let mut horiz_lines: Vec<&PLine> = Vec::new();
     for l in lines {
-        let t = l.text.trim();
-        if t.is_empty() {
+        if l.text.trim().is_empty() {
             continue;
         }
+        if is_vertical_line(l) {
+            vert_lines.push(l);
+        } else {
+            horiz_lines.push(l);
+        }
+    }
+
+    // 1) 竖排日漫气泡聚类：水平间距 <= 2.2 * col_w 且垂直明显重叠的列并为一个气泡（从右向左阅读）
+    let mut groups: Vec<Group> = Vec::new();
+    if !vert_lines.is_empty() {
+        vert_lines.sort_by(|a, b| b.right.partial_cmp(&a.right).unwrap_or(std::cmp::Ordering::Equal));
+        let mut used = vec![false; vert_lines.len()];
+        for i in 0..vert_lines.len() {
+            if used[i] {
+                continue;
+            }
+            used[i] = true;
+            let mut cluster: Vec<&PLine> = vec![vert_lines[i]];
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for j in 0..vert_lines.len() {
+                    if used[j] {
+                        continue;
+                    }
+                    let b = vert_lines[j];
+                    let near = cluster.iter().any(|a| {
+                        let wa = (a.right - a.left).max(1.0);
+                        let wb = (b.right - b.left).max(1.0);
+                        let cw = wa.max(wb);
+                        let ha = (a.bottom - a.top).max(1.0);
+                        let hb = (b.bottom - b.top).max(1.0);
+                        let h_gap = (a.left - b.right).max(b.left - a.right);
+                        let v_overlap = a.bottom.min(b.bottom) - a.top.max(b.top);
+                        let top_close = (a.top - b.top).abs() <= ha.max(hb) * 0.65;
+                        h_gap >= -cw * 0.4 && h_gap <= cw * 2.2 && (v_overlap >= ha.min(hb) * 0.35 || top_close)
+                    });
+                    if near {
+                        used[j] = true;
+                        cluster.push(b);
+                        changed = true;
+                    }
+                }
+            }
+            cluster.sort_by(|a, b| {
+                let ca = (a.left + a.right) * 0.5;
+                let cb = (b.left + b.right) * 0.5;
+                cb.partial_cmp(&ca).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let lx = cluster.iter().map(|l| l.left).fold(f32::MAX, f32::min);
+            let ty = cluster.iter().map(|l| l.top).fold(f32::MAX, f32::min);
+            let rx = cluster.iter().map(|l| l.right).fold(f32::MIN, f32::max);
+            let by = cluster.iter().map(|l| l.bottom).fold(f32::MIN, f32::max);
+            let col_w_sum: f32 = cluster.iter().map(|l| (l.right - l.left).max(1.0)).sum();
+            let text = cluster.iter().map(|l| l.text.trim()).collect::<String>();
+            groups.push(Group {
+                left: lx,
+                top: ty,
+                right: rx,
+                bottom: by,
+                last_left: lx,
+                last_bottom: by,
+                last_h: (col_w_sum / cluster.len() as f32).max(12.0),
+                line_h_sum: col_w_sum,
+                line_count: cluster.len(),
+                text,
+            });
+        }
+    }
+
+    // 2) 横排正文/标题/元数据聚类
+    let mut hgroups: Vec<Group> = Vec::new();
+    for l in horiz_lines {
+        let t = l.text.trim();
         let lh = (l.bottom - l.top).max(1.0);
         let is_contact = is_contact_or_url_line(t);
-        let merge = if let Some(g) = groups.last() {
+        let is_heading = is_heading_line(t);
+        let merge = if let Some(g) = hgroups.last() {
             let line_h = g.last_h.max(lh);
             let h_ratio = g.last_h / lh;
             let v_gap = l.top - g.last_bottom;
             let left_delta = (l.left - g.last_left).abs();
             let prev_is_contact = is_contact_or_url_line(&g.text);
+            let prev_is_heading = is_heading_line(&g.text);
+            let is_det_placeholder = t == "\u{25A1}" && g.text == "\u{25A1}";
             let prev_ends_heading = g.text.trim_end().ends_with(|c: char| matches!(c, '。' | '！' | '？' | '!' | '?'))
                 || (g.text.trim_end().ends_with('.') && v_gap > line_h * 0.45);
             let looks_standalone_title = {
@@ -206,14 +375,31 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
                     && s.chars().count() <= 48
                     && v_gap > line_h * 0.30
             };
+            let is_prose = !is_heading
+                && !prev_is_heading
+                && !is_metadata_row(t)
+                && !is_metadata_row(&g.text)
+                && !is_contact
+                && !prev_is_contact;
+            let max_v_gap = if is_prose && (0.85..=1.18).contains(&h_ratio) && !is_det_placeholder {
+                line_h * 0.68
+            } else if is_det_placeholder {
+                // DBNet 气泡框行间通常留有明显空白，适度放宽以并入同一韩漫气泡
+                line_h * 0.72
+            } else {
+                line_h * 0.42
+            };
+            let max_left_delta = if is_det_placeholder { line_h * 2.2 } else { line_h * 1.15 };
             !is_contact
                 && !prev_is_contact
+                && !is_heading
+                && !prev_is_heading
                 && !is_metadata_row(t)
                 && !is_metadata_row(&g.text)
                 && (0.80..=1.25).contains(&h_ratio)
                 && v_gap >= -line_h * 0.65
-                && v_gap <= line_h * 0.42
-                && left_delta <= line_h * 1.15
+                && v_gap <= max_v_gap
+                && left_delta <= max_left_delta
                 && !prev_ends_heading
                 && !looks_standalone_title
         } else {
@@ -221,7 +407,7 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
         };
 
         if merge {
-            let g = groups.last_mut().unwrap();
+            let g = hgroups.last_mut().unwrap();
             let need_space = g
                 .text
                 .chars()
@@ -235,7 +421,9 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
             if need_space {
                 g.text.push(' ');
             }
-            g.text.push_str(t);
+            if t != "\u{25A1}" {
+                g.text.push_str(t);
+            }
             g.left = g.left.min(l.left);
             g.top = g.top.min(l.top);
             g.right = g.right.max(l.right);
@@ -246,7 +434,7 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
             g.line_h_sum += lh;
             g.line_count += 1;
         } else {
-            groups.push(Group {
+            hgroups.push(Group {
                 left: l.left,
                 top: l.top,
                 right: l.right,
@@ -260,6 +448,7 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
             });
         }
     }
+    groups.extend(hgroups);
 
     let fw = frame.width as f32;
     let fh = frame.height as f32;
@@ -337,9 +526,13 @@ pub fn is_translatable_block(text: &str, target: &str) -> bool {
         }
     }
     if target == "en" {
-        return cjk >= 1;
+        return cjk >= 1 || has_kana(t) || has_hangul(t);
     }
-    // target == "zh": 需要至少 2 个英文字母且有至少一个 >=2 字母单词；若已是中文为主则跳过
+    // target == "zh": 含日文假名或韩文音节直接判定为可译外文（不被汉字比例误杀）
+    if has_kana(t) || has_hangul(t) {
+        return true;
+    }
+    // 纯拉丁文本需要至少 2 个英文字母且有至少一个 >=2 字母单词；若已是中文为主则跳过
     if ascii_letters < 2 || max_alpha_run < 2 {
         return false;
     }
@@ -536,5 +729,37 @@ mod tests {
         // 模拟模型丢失占位符：应诚实计入 missed
         let (_, missed2) = restore_tokens("价格为 $5 与 $3.50。", &pt.tokens);
         assert_eq!(missed2, 4);
+    }
+
+    #[test]
+    fn allows_japanese_and_korean_and_merges_vertical_manga_rtl_and_prose_paragraphs() {
+        // 日文（含假名+汉字）与韩文均放行；纯中文与中英混排短句继续跳过
+        assert!(is_translatable_block("待ってよ！俺はまだ諦めていないんだ！", "zh"));
+        assert!(is_translatable_block("ドキドキ！", "zh"));
+        assert!(is_translatable_block("잠깐만! 거기 멈춰!", "zh"));
+        assert!(!is_translatable_block("这个提示框不应被覆盖。", "zh"));
+        assert!(!is_translatable_block("Mixed CN/EN: 这个提示框不应被覆盖。", "zh"));
+
+        // 竖排日漫气泡按从右向左合并成单一宽气泡块
+        let frame = mk_frame(400, 320, [255, 255, 255]);
+        let vlines = vec![
+            mk_line("待ってよ！", 260.0, 40.0, 290.0, 180.0),
+            mk_line("俺はまだ", 220.0, 45.0, 250.0, 165.0),
+            mk_line("諦めていない", 180.0, 40.0, 210.0, 210.0),
+        ];
+        let vblks = build_blocks(&vlines, &frame, 0, 0);
+        assert_eq!(vblks.len(), 1);
+        assert_eq!(vblks[0].text, "待ってよ！俺はまだ諦めていない");
+
+        // 双栏 Times 15px 紧行距正文（v_gap=8, lh=18 -> 0.44x）正常合并，同时标题独立
+        let paper = vec![
+            mk_line("1. Method Overview", 40.0, 20.0, 200.0, 38.0),
+            mk_line("Each layer invokes sparse routing", 40.0, 46.0, 300.0, 64.0),
+            mk_line("over fixed blocks of length B=128", 40.0, 72.0, 300.0, 90.0),
+        ];
+        let pblks = build_blocks(&paper, &frame, 0, 0);
+        assert_eq!(pblks.len(), 2);
+        assert_eq!(pblks[0].text, "1. Method Overview");
+        assert!(pblks[1].text.contains("sparse routing over fixed blocks"));
     }
 }
