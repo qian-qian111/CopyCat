@@ -1,7 +1,8 @@
 //! 诊断包：脱敏日志 + 脱敏配置 + 系统信息 → zip，方便发给开发者排查问题。
 //!
-//! 隐私：日志里 `uia/raw/paddle/ai:` 那几行是识别出来的正文，打包前会被替换成
-//! 「[识别文本已省略，共 N 字]」；API Key 在 config-redacted.txt 里打成 ***。
+//! 隐私：日志里 `uia/raw/paddle/ai:`、`translate sample:`、`som[i] src=...`、`translate refusal text skipped`
+//! 以及 `AI 拒识:` 后附带的正文/模型输出，打包前都会被替换成只保留字数的占位符；
+//! API Key 在 config-redacted.txt 里打成 ***。
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -85,7 +86,7 @@ pub fn export_bundle(ocr_backend: &str) -> Result<PathBuf, String> {
         c.save_capture,
         crate::core::config::is_portable_mode()
     ));
-    info.push_str("log_text_redacted: true (uia/raw/paddle/ai text lines, URL query secrets, Bearer/sk keys omitted)\n");
+    info.push_str("log_text_redacted: true (uia/raw/paddle/ai/translate sample/som/refusal text, URL query secrets, Bearer/sk keys omitted)\n");
     zw.start_file("system.txt", opts).map_err(|e| e.to_string())?;
     zw.write_all(info.as_bytes()).map_err(|e| e.to_string())?;
 
@@ -115,15 +116,42 @@ pub fn redact_secrets_inline(s: &str) -> String {
     out.into_owned()
 }
 
-/// 去掉日志里的识别正文及内联敏感信息：`uia:` / `raw:` / `paddle:` / `ai:` 开头的行
-/// 是 OCR/界面读出来的用户文字，替换成只保留字数的占位符。
-/// 其它行（启动、热键、引擎、耗时、错误）保留并脱敏 URL 参数/密钥；时间戳保留。
+fn is_timestamped_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    b.len() >= 21
+        && b[0] == b'['
+        && b[1..5].iter().all(u8::is_ascii_digit)
+        && b[5] == b'-'
+        && b[6..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'-'
+        && b[9..11].iter().all(u8::is_ascii_digit)
+        && b[11] == b' '
+}
+
+/// 去掉日志里的识别/翻译正文、模型拒识/拒译输出片段及内联敏感信息，
+/// 替换成只保留字数的占位符；其它行（启动、热键、引擎、耗时、错误）保留并脱敏 URL 参数/密钥。
+/// 兼容旧版日志中因原文含换行产生的无时间戳续行。
 pub fn redact_text_log(log_txt: &str) -> String {
     let mut out = String::new();
+    let mut skip_untagged_cont = false;
     for line in log_txt.lines() {
-        let (prefix, rest) = match line.find(']') {
-            Some(i) => (&line[..=i], line[i + 1..].trim_start()),
-            None => ("", line.trim_start()),
+        let has_ts = is_timestamped_line(line);
+        if skip_untagged_cont && !has_ts {
+            out.push_str(&format!(
+                "[续行文本已省略，共 {} 字]\n",
+                line.trim().chars().count()
+            ));
+            continue;
+        }
+        skip_untagged_cont = false;
+
+        let (prefix, rest) = if has_ts {
+            match line.find(']') {
+                Some(i) => (&line[..=i], line[i + 1..].trim_start()),
+                None => ("", line.trim_start()),
+            }
+        } else {
+            ("", line.trim_start())
         };
         let mut redacted: Option<String> = None;
         for tag in ["uia:", "raw:", "paddle:", "ai:"] {
@@ -135,7 +163,58 @@ pub fn redact_text_log(log_txt: &str) -> String {
                     tag,
                     body.chars().count()
                 ));
+                skip_untagged_cont = has_ts;
                 break;
+            }
+        }
+        if redacted.is_none() {
+            if let Some(body) = rest.strip_prefix("translate sample:") {
+                let body = body.trim();
+                redacted = Some(format!(
+                    "{} translate sample: [翻译文本已省略，共 {} 字]",
+                    prefix,
+                    body.chars().count()
+                ));
+                skip_untagged_cont = has_ts;
+            } else if let Some(after_som) = rest.strip_prefix("som[") {
+                if let Some(close) = after_som.find(']') {
+                    let idx = &after_som[..close];
+                    let tail = after_som[close + 1..].trim_start();
+                    if !idx.is_empty()
+                        && idx.bytes().all(|b| b.is_ascii_digit())
+                        && tail.starts_with("src=")
+                    {
+                        redacted = Some(format!(
+                            "{} som[{}] [翻译文本已省略，共 {} 字]",
+                            prefix,
+                            idx,
+                            tail.chars().count()
+                        ));
+                        skip_untagged_cont = has_ts;
+                    }
+                }
+            } else if rest.starts_with("translate refusal text skipped") {
+                if let Some(colon) = rest.find(':') {
+                    let head = rest[..colon].trim_end();
+                    let body = rest[colon + 1..].trim();
+                    redacted = Some(format!(
+                        "{} {}: [拒译回复已省略，共 {} 字]",
+                        prefix,
+                        head,
+                        body.chars().count()
+                    ));
+                    skip_untagged_cont = has_ts;
+                }
+            } else if let Some(pos) = rest.find("AI 拒识:") {
+                let head = redact_secrets_inline(&rest[..pos]);
+                let body = rest[pos + "AI 拒识:".len()..].trim();
+                redacted = Some(format!(
+                    "{} {}AI 拒识: [拒识回复已省略，共 {} 字]",
+                    prefix,
+                    head,
+                    body.chars().count()
+                ));
+                skip_untagged_cont = has_ts;
             }
         }
         match redacted {
@@ -185,5 +264,37 @@ mod tests {
         assert!(out.contains("raw: [识别文本已省略，共 6 字]"));
         assert!(out.contains("paddle: [识别文本已省略，共 6 字]"));
         assert!(out.contains("ai: [识别文本已省略，共 4 字]"));
+    }
+
+    #[test]
+    fn redacts_translate_som_and_refusal_lines() {
+        let log = "som[0] src=\"无时间戳原文\" -> zh=\"无时间戳译文\"\n\
+[2026-12-28 20:00:01.000] translate sample: Secret Source -> 秘密译文 | Other -> 其他\n\
+隐藏的续行正文\n\
+[2026-12-28 20:00:02.000] som[2] src=\"秘密韩文原文\" -> zh=\"秘密中文译文\"\n\
+[2026-12-28 20:00:03.000] translate refusal text skipped (uid=4): 抱歉，我无法翻译该敏感内容\n\
+[2026-12-28 20:00:04.000] ai failed: AI 拒识: 抱歉，我无法识别该敏感图片\n\
+[2026-12-28 20:00:05.000] translate overlay ok (auto=false): det=8 dropped=0 rendered=6\n";
+        let out = redact_text_log(log);
+        for leaked in [
+            "Secret Source",
+            "秘密译文",
+            "隐藏的续行正文",
+            "秘密韩文原文",
+            "秘密中文译文",
+            "无时间戳原文",
+            "无时间戳译文",
+            "无法翻译该敏感内容",
+            "无法识别该敏感图片",
+        ] {
+            assert!(!out.contains(leaked), "leaked secret text: {leaked}\nout={out}");
+        }
+        assert!(out.contains("translate sample: [翻译文本已省略，共 "));
+        assert!(out.contains("[续行文本已省略，共 7 字]"));
+        assert!(out.contains("som[2] [翻译文本已省略，共 "));
+        assert!(out.contains("som[0] [翻译文本已省略，共 "));
+        assert!(out.contains("translate refusal text skipped (uid=4): [拒译回复已省略，共 "));
+        assert!(out.contains("ai failed: AI 拒识: [拒识回复已省略，共 "));
+        assert!(out.contains("translate overlay ok (auto=false): det=8 dropped=0 rendered=6"));
     }
 }

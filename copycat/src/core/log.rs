@@ -62,7 +62,15 @@ fn ensure() {
 
 pub fn log(msg: &str) {
     ensure();
-    let line = format!("[{}] {}\n", now(), msg);
+    // 强制单行日志：防止多行 OCR/翻译/拒译文本把续行甩出前缀标签，绕过诊断包脱敏。
+    let single;
+    let body = if msg.contains('\n') || msg.contains('\r') {
+        single = msg.replace("\r\n", "\\n").replace('\r', "\\r").replace('\n', "\\n");
+        single.as_str()
+    } else {
+        msg
+    };
+    let line = format!("[{}] {}\n", now(), body);
     if let Ok(mut g) = LOG.lock() {
         rotate_if_needed(&mut g);
         if let Some(f) = g.as_mut() {

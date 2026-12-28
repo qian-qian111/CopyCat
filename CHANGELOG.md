@@ -4,7 +4,26 @@
 
 ---
 
-## [v1.3.2] - 2026-12-28（本地已验证 · 未推送）
+## [v1.3.3] - 2026-12-28（GitHub Latest）
+- **隐私与稳定性修复**：
+  - **诊断包完整脱敏**（`core/diag.rs` / `core/log.rs`）：
+    - `redact_text_log()` 除原有的 `uia:` / `raw:` / `paddle:` / `ai:` 外，新增脱敏 `translate sample:`、`som[i] src=... -> zh=...`（兼容无时间戳行，避免 `som[i]` 中 `]` 误切前缀）、`translate refusal text skipped` 及 `ai failed: AI 拒识:` 后的模型输出片段，仅保留字数与定位信息；
+    - `log::log()` 强制转义 `\r` / `\n` 为单行写入，防止多行文本把续行甩出前缀标签；`redact_text_log()` 同时用时间戳判定兜底遮蔽旧版日志中已落盘的无时间戳续行；
+    - 同步更新诊断包 `system.txt` 中的 `log_text_redacted` 说明。
+  - **修复超长中文历史导入崩溃**（`core/history.rs`）：将 `it.text.truncate(200_000)` 替换为按 UTF-8 `is_char_boundary()` 回退的安全截断函数 `truncate_utf8_bytes()`，彻底消除多字节汉字（`200_000 % 3 == 2`）与 Emoji 跨边界导入时的 `panic`。
+  - **修复二分拒译统计偏差**（`ocr/ai.rs`）：`fetch_chunk_isolating_refusals()` 改为逐项返回 `refused_flags`，确保 `1301` / `content_filter` 二分隔离条目准确计入 `refused_count` 而非 `omitted_count`，且二分期间的非审核网络/5xx 错误不再误报为拒译。
+- **包含 `v1.3.2`（未单独发版）全部改进**：
+  - 设置页可编辑 `ocr_prompt.txt` / `translate_prompt.txt`（支持 `{target}`、`{max_idx}`）与一键「重置原始提示词」；
+  - AI 识图 `recognize()` 复用共享连接池、拦截 `content_filter` / 礼貌拒识，且 `hybrid` 模式下失败/拒识自动回退本地 `PP-OCRv5` 结果（绝不写入拒识话术到剪贴板）。
+- **验证（全部通过 · 0 警告）**：`copycat` **`71/71`** + `launcher`/`installer` **`4+4`** + `node --check main.js` + **`20/20` 分层 OCR 回归（`--release`，`2.57s`，全部 `drop=0`）** + **`24/24` E2E**（热缓存 `0ms`、视觉核验无重叠/无重影）+ **`8/8` Mock 拒识/拒译端到端测试**（验证 `omitted=0 refused=2 rendered=6` 与 `hybrid` 三类拒识自动回退本地）。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`9468d4ea03cf9dd934ca7f74ea8ffc9ce9e06dc20699b71fc76642a8cc2d17bb`（`37.19 MiB`）
+  - `CopyCat-Setup.exe`：`c3362a3809d3a8056651472d7ea0b646c95ce747bbb8bd12489f4f39682b18cc`（`37.23 MiB`）
+  - Payload `CCPAYL2`：`9b0e1c76a3f72c1b833e92e110518e44d1ada16d5936381cc05bc0178db905c3`
+
+---
+
+## [v1.3.2] - 2026-12-28（本地留档 · 已并入 v1.3.3 发布）
 - **新增 / 修复**：
   - **可编辑双提示词 + 一键重置**（`core/config.rs` / `ocr/ai.rs` / `ui/settings.rs` / `ui/assets/main.{html,js}`）：
     - 数据目录新增 `ocr_prompt.txt` 与 `translate_prompt.txt`（支持多行编辑，留空或等同默认时自动使用内置版本）；
@@ -23,7 +42,7 @@
 
 ---
 
-## [v1.3.1] - 2026-12-28（本地历史 · 未推送）
+## [v1.3.1] - 2026-12-28（GitHub 历史）
 - **核心升级**：
   - **韩文 + 日文全本地 OCR**（`ocr/native/mod.rs` / `core/config.rs` / `package.py`）：
     - 随包集成 `korean_PP-OCRv5_mobile_rec.onnx`（`12.78 MiB`）+ `ppocrv5_korean_dict.txt`（完整覆盖 **11,172** 个现代韩文音节），与内置中/英/日模型共享同一 `det` 会话并按需懒加载（日常零额外启动耗时）；
@@ -49,12 +68,12 @@
     - 新增 `is_content_filter_error()`（识别智谱 `1301`、`content_filter`、`data_inspection_failed`、HTTP `451`、`finish_reason: "content_filter"`）+ 递归二分隔离（1 句敏感不再拖垮同批 7 句），以及 `is_refusal_response()` 防把「抱歉，我无法翻译」贴到气泡上并诚实提示 `refused_count`。
 - **校验值**：
   - `CopyCat-Portable.exe`：`1c3030c5c89e1c45632d95c6de28b899fa37ea22a9b0f9848954e69c13486326`（`37.17 MiB`）
-  - `CopyCat-Setup.exe`：`21a2e47f31051b9ef8c29f728ac26612d436e2874b1fb7cf768fb59`（`37.22 MiB`）
+  - `CopyCat-Setup.exe`：`21a2e47f31051b9ef8c29f728ac200b7db6a26612d436e2874b1fb7cf768fb59`（`37.22 MiB`）
   - Payload `CCPAYL2`：`e2d67fbba2f6c32bfbfe1ba1960063cbe7734d92b0120129409d27bd9eec11e4`
 
 ---
 
-## [v1.3.0] - 2026-12-28（本地已验证 · 未推送）
+## [v1.3.0] - 2026-12-28（GitHub 历史）
 - **新增 / 优化**：
   - **日漫竖排气泡与多语种直译**（`ocr/types.rs` / `ocr/native/mod.rs` / `ocr/blocks.rs`）：
     - `RawOcrOutput` 透传 DBNet 原始检测框 `det_boxes`；

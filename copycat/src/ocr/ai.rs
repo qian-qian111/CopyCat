@@ -684,6 +684,7 @@ pub fn translate_blocks_with_stats(
     // 按 ≤8 条切分，最多 3 路复用连接池并发（兼顾大页吞吐与限流）
     let chunks: Vec<&[String]> = unique_masked.chunks(CHUNK_SIZE).collect();
     let mut merged: Vec<Option<String>> = vec![None; unique_texts.len()];
+    let mut refused_flags: Vec<bool> = vec![false; unique_texts.len()];
     let mut first_err: Option<String> = None;
     let mut any_ok = false;
     let mut global_off = 0usize;
@@ -745,13 +746,15 @@ pub fn translate_blocks_with_stats(
         // 遇内容审核拒译时自动二分拆分：保住同批中无辜句子，仅隔离拒译单条；其余仅对瞬时错误重试一次
         for (off, chunk, err) in failed_chunks {
             if is_content_filter_error(&err) {
-                let (isolated, ref_n) =
+                let (isolated, iso_flags) =
                     fetch_chunk_isolating_refusals(&url, &api_key, &model, chunk, target_name, &gloss_str, &ctx_str);
-                for (j, val) in isolated.into_iter().enumerate() {
+                let ref_n = iso_flags.iter().filter(|&&f| f).count();
+                for (j, (val, is_ref)) in isolated.into_iter().zip(iso_flags.into_iter()).enumerate() {
                     if val.is_some() {
                         any_ok = true;
                     }
                     merged[off + j] = val;
+                    refused_flags[off + j] = is_ref;
                 }
                 if ref_n > 0 {
                     crate::core::log::log(&format!(
@@ -865,9 +868,13 @@ pub fn translate_blocks_with_stats(
                     restored
                 }
             }
-            // 模型漏回某项或被内容审核拦截时保留原文（同时计数供 UI 如实提示，不破坏整页译文）
+            // 被内容审核拦截（refused_flags）计入 refused_count；其余漏回/网络错误计入 omitted_count，避免误报。
             _ => {
-                omitted_count += uid_slots[uid].len();
+                if refused_flags[uid] {
+                    refused_count += uid_slots[uid].len();
+                } else {
+                    omitted_count += uid_slots[uid].len();
+                }
                 unique_texts[uid].clone()
             }
         };
@@ -889,7 +896,7 @@ pub fn translate_blocks_with_stats(
 }
 
 /// 当整批触发上游内容审核（如智谱 1301 / content_filter）时递归二分隔离：
-/// 避免 1 句敏感台词拖垮同批 7 句正常内容，返回 `(每项译文或 None, 被拦截条数)`。
+/// 避免 1 句敏感台词拖垮同批 7 句正常内容，返回 `(每项译文或 None, 每项是否确因内容审核被拒)`。
 fn fetch_chunk_isolating_refusals(
     url: &str,
     api_key: &str,
@@ -898,16 +905,16 @@ fn fetch_chunk_isolating_refusals(
     target_name: &str,
     glossary: &str,
     rolling_ctx: &str,
-) -> (Vec<Option<String>>, usize) {
+) -> (Vec<Option<String>>, Vec<bool>) {
     if chunk.is_empty() {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new());
     }
     if chunk.len() == 1 {
-        return (vec![None], 1);
+        return (vec![None], vec![true]);
     }
     let mid = chunk.len() / 2;
     let mut out = vec![None; chunk.len()];
-    let mut refused = 0usize;
+    let mut refused = vec![false; chunk.len()];
     for (base, sub) in [(0usize, &chunk[..mid]), (mid, &chunk[mid..])] {
         match request_indexed_chunk(url, api_key, model, sub, target_name, glossary, rolling_ctx) {
             Ok(items) => {
@@ -916,17 +923,16 @@ fn fetch_chunk_isolating_refusals(
                 }
             }
             Err(e) if is_content_filter_error(&e) => {
-                let (sub_out, sub_ref) = fetch_chunk_isolating_refusals(
+                let (sub_out, sub_flags) = fetch_chunk_isolating_refusals(
                     url, api_key, model, sub, target_name, glossary, rolling_ctx,
                 );
-                for (j, v) in sub_out.into_iter().enumerate() {
+                for (j, (v, is_ref)) in sub_out.into_iter().zip(sub_flags.into_iter()).enumerate() {
                     out[base + j] = v;
+                    refused[base + j] = is_ref;
                 }
-                refused += sub_ref;
             }
-            Err(_) => {
-                refused += sub.len();
-            }
+            // 非审核错误（如瞬时网络/5xx）不虚报为拒译，交由外层计入 omitted_count
+            Err(_) => {}
         }
     }
     (out, refused)

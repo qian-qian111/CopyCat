@@ -131,6 +131,20 @@ pub fn export_to_file() -> Result<PathBuf, String> {
     Ok(p)
 }
 
+const MAX_IMPORT_TEXT_BYTES: usize = 200_000;
+
+/// 按 UTF-8 字符边界安全截断，避免多字节汉字/Emoji 落点触发 String::truncate panic。
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
 /// 从 JSON 文本导入历史（合并后按时间倒序，裁剪到上限）。返回成功导入的条数。
 pub fn import_json(text: &str, limit: usize) -> Result<usize, String> {
     let incoming: Vec<HistoryItem> =
@@ -141,9 +155,7 @@ pub fn import_json(text: &str, limit: usize) -> Result<usize, String> {
         if it.text.trim().is_empty() {
             continue;
         }
-        if it.text.len() > 200_000 {
-            it.text.truncate(200_000);
-        }
+        truncate_utf8_bytes(&mut it.text, MAX_IMPORT_TEXT_BYTES);
         if it.engine.is_empty() {
             it.engine = "win".to_string();
         }
@@ -160,4 +172,33 @@ pub fn import_json(text: &str, limit: usize) -> Result<usize, String> {
     }
     save_locked(&g);
     Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{truncate_utf8_bytes, MAX_IMPORT_TEXT_BYTES};
+
+    #[test]
+    fn truncate_utf8_bytes_handles_cjk_and_emoji_boundaries() {
+        // 70_000 * 3 = 210_000 bytes; 200_000 % 3 == 2（正落在汉字中间，旧实现必 panic）
+        let mut cjk = "汉".repeat(70_000);
+        truncate_utf8_bytes(&mut cjk, MAX_IMPORT_TEXT_BYTES);
+        assert_eq!(cjk.len(), 199_998);
+        assert_eq!(cjk.chars().count(), 66_666);
+
+        // 4 字节 Emoji 跨越边界
+        let mut emoji = "😀".repeat(5); // 20 bytes
+        truncate_utf8_bytes(&mut emoji, 10);
+        assert_eq!(emoji.len(), 8);
+        assert_eq!(emoji, "😀😀");
+
+        // 恰好命中边界 / 未超限 / 0 上限
+        let mut exact = "汉".repeat(4);
+        truncate_utf8_bytes(&mut exact, 12);
+        assert_eq!(exact.len(), 12);
+        truncate_utf8_bytes(&mut exact, 100);
+        assert_eq!(exact.len(), 12);
+        truncate_utf8_bytes(&mut exact, 0);
+        assert!(exact.is_empty());
+    }
 }
