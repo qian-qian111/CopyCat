@@ -4,18 +4,25 @@
 
 ---
 
-## [v1.3.4] - 2026-12-28（GitHub Latest）
+## [v1.3.4] - 2026-12-29（修订版 · GitHub Latest）
 - **新增：内置「检查更新」功能**（`core/update.rs` / `core/config.rs` / `ui/tray.rs` / `app.rs` / `ui/settings.rs` / `ui/ipc.rs` / `ui/assets/main.{html,js}`）：
   - **双入口一键检查**：托盘右键新增 `↻ 检查更新`；设置页底部新增「版本与更新」卡片（动态显示当前版本号、`检查更新`、`打开 Releases` / `前往下载 vX.Y.Z`、纯文本更新摘要）。
   - **可选启动静默检查**：新增 `auto_check_update`（默认 `false`，保持纯离线启动；开启后仅在发现新版时轻提示）。
   - **双通道防限流**：优先调用 GitHub Releases REST API 获取完整摘要；遇共享代理 IP `403 / 429` 限流时自动切换 `releases/latest` 的 `302` 跳转通道解析 `Location` 最新 Tag（零 API 限流）。
-  - **安全原则**：严格校验语义化版本号与官方 HTTPS 白名单 `https://github.com/qian-qian111/CopyCat/releases`，仅由系统默认浏览器打开官方下载页，不静默下载执行未签名二进制；WebView2 CSP 保持 `connect-src 'none'`。
+  - **安全原则**：严格校验官方 HTTPS 白名单 `https://github.com/qian-qian111/CopyCat/releases`，仅由系统默认浏览器打开官方下载页，不静默下载执行未签名二进制；WebView2 CSP 保持 `connect-src 'none'`。
+- **修订版修复（9 项审阅核实项）**：
+  - `ui/translate_overlay.rs` / `pipeline.rs`：真实统计 `fitted.len() + tilted_rendered` 与 `overflow_skipped`；全部块因过长溢出时立即隐藏空层避免留空胶囊，并在非自动模式下提示调小字号；合并为单一 `show(..., is_auto)`。
+  - `ocr/native/mod.rs`：`split_wide_crop_ranges()` 删除空 `if score == 0 {}` 分支，同分空白谷底按距 `target` 最近选择（避免偏左硬切）。
+  - `ocr/ai.rs`：`is_retryable_error()` 收紧为白名单（仅重试 `408/409/425/429/5xx` 与 `翻译请求失败:` / `读取响应失败:`），确定性 JSON 解析错误快速失败；`is_content_filter_error()` 移除宽泛裸词（`safety` / `moderation` / `敏感内容` / `返回 451`），仅匹配结构化错误码与明确短语。
+  - `ocr/uia.rs`：`GetText(4096)` 截断判定改为按 UTF-16 码元 `encode_utf16().count() < 4096`。
+  - `pipeline.rs` / `ui/translate_overlay.rs`：自动翻译路径的 `paddle` / `winocr` 错误提示补充 `if !is_auto` 守卫；新增 `defer_auto_retranslate()` 防止 `OCR_BUSY` 时丢弃滚停自动重译。
+  - `core/update.rs` / `app.rs` / `ui/settings.rs`：升级为完整 **SemVer 2.0.0** 预发布排序（`1.4.0 > 1.4.0-rc.1 > 1.4.0-beta.10 > 1.4.0-beta.2`）；新增共享 `try_begin_check()` 防并发锁避免连点托盘/设置页弹出多个请求与对话框。
 - **文档与版本同步**：同步 `README.md`、`copycat/dist/使用说明.md`、`copycat/Cargo.toml`、`launcher/Cargo.toml`、3 个 `.rc` 文件及双方 `Cargo.lock` 至 **`1.3.4`**。
-- **验证（全部通过 · 0 警告）**：`copycat` **`76/76`** + `launcher`/`installer` **`4+4`**（双仓 `--locked` 通过）+ CI 一致性校验 + `node --check main.js` + `deps-manifest.json` 7/7 + **`20/20` OCR 回归（`--release`，`3.30s`，全部 `drop=0`）** + **`24/24` E2E** + **`8/8` Mock 拒识/拒译** + 设置页新卡片实拍与真实 GitHub `302` 跳转验证 + PE `VERSIONINFO=1.3.4` 核验。
+- **验证（全部通过 · 0 警告）**：`copycat` **`78/78`** + `launcher`/`installer` **`4+4`**（双仓 `--locked` 通过）+ CI 一致性校验 + `deps-manifest.json` 7/7 + **`20/20` OCR 回归（`--release`，`2.41s`，全部 `drop=0`）** + **`24/24` E2E** + **`8/8` Mock 拒识/拒译**（`omitted=0 refused=2 rendered=6`）+ PE `VERSIONINFO=1.3.4` 核验。
 - **校验值**：
-  - `CopyCat-Portable.exe`：`f2fdcfaa7baacb0ef8c2e8997543f661045984d3a5dbfe827d990118bbd0706c`（`37.20 MiB`）
-  - `CopyCat-Setup.exe`：`fcfb849d0df35cf9ddbe388ce90b5096f04846b79aa38f0082f4153e19b8337a`（`37.24 MiB`）
-  - Payload `CCPAYL2`：`72488a5f34b3a5071dd80666b015d9bd81e31de6ffba1d1d47bd3cb6c23851a5`
+  - `CopyCat-Portable.exe`：`d634a6195f2447eca334026bfdfea35a6c07e67566f235fee59ab0689345aa64`（`37.20 MiB`）
+  - `CopyCat-Setup.exe`：`6b1b6fc3de4d51ebc16eeca0628f151ba37d8a65ba43598af30a9c502f5ae2ce`（`37.24 MiB`）
+  - Payload `CCPAYL2`：`7a8cca4d910ef50d588075556d6b500063f8d8066f53ecd637d4b65c27d3a945`
 
 ---
 

@@ -91,6 +91,8 @@ pub fn spawn_auto_translate_overlay(
     source_rect: windows::Win32::Foundation::RECT,
 ) {
     if OCR_BUSY.swap(true, Ordering::SeqCst) {
+        log::log("auto-translate deferred: previous OCR task still running");
+        translate_overlay::defer_auto_retranslate();
         return;
     }
     std::thread::spawn(move || {
@@ -167,7 +169,9 @@ fn run_translate_overlay(
             Ok(raw) => (raw.lines, raw.total_boxes, raw.dropped_low_conf, raw.det_boxes),
             Err(e) => {
                 log::log(&format!("translate overlay paddle failed: {e}"));
-                toast::show(&format!("✕ OCR: {}", truncate(&e, 36)), false, cx, cy, 2400);
+                if !is_auto {
+                    toast::show(&format!("✕ OCR: {}", truncate(&e, 36)), false, cx, cy, 2400);
+                }
                 return;
             }
         }
@@ -194,7 +198,10 @@ fn run_translate_overlay(
                 (ls, n, 0, rects)
             }
             Err(e) => {
-                toast::show(&format!("✕ OCR: {}", truncate(&e, 36)), false, cx, cy, 2400);
+                log::log(&format!("translate overlay winocr failed: {e}"));
+                if !is_auto {
+                    toast::show(&format!("✕ OCR: {}", truncate(&e, 36)), false, cx, cy, 2400);
+                }
                 return;
             }
         }
@@ -249,7 +256,7 @@ fn run_translate_overlay(
                         }
                     }
                     let (rendered, unchanged) = translate_overlay::show(
-                        x, y, ww, hh, som_blks, bind_hwnd, bind_rect, init_fg,
+                        x, y, ww, hh, som_blks, bind_hwnd, bind_rect, init_fg, is_auto,
                     );
                     log::log(&format!(
                         "translate overlay vlm-som ok (auto={is_auto}): det={det_boxes} dropped={dropped_low} lines={} omitted={} hangul_guarded={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",
@@ -326,6 +333,7 @@ fn run_translate_overlay(
                 bind_hwnd,
                 bind_rect,
                 init_fg,
+                is_auto,
             );
             log::log(&format!(
                 "translate overlay ok (auto={is_auto}): det={det_boxes} dropped={dropped_low} total={total_blocks} filtered={filtered_out} sent={} omitted={} refused={} cache={} unchanged={unchanged} rendered={rendered} src={bind_hwnd} init_fg={init_fg} cap={cap_ms}ms ocr={ocr_ms}ms api={api_ms}ms model={} (clipboard untouched)",

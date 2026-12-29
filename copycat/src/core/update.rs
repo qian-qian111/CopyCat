@@ -3,7 +3,27 @@
 //! 安全原则：不静默下载或执行未签名二进制；仅提示版本与更新摘要，并由用户确认后用系统浏览器打开官方 Release 页。
 
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use serde::{Deserialize, Serialize};
+
+static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+pub struct CheckGuard;
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        CHECK_IN_FLIGHT.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+/// 防止连点托盘「检查更新」或与设置页并发触发多个请求与弹窗。
+pub fn try_begin_check() -> Option<CheckGuard> {
+    if CHECK_IN_FLIGHT.swap(true, AtomicOrdering::SeqCst) {
+        None
+    } else {
+        Some(CheckGuard)
+    }
+}
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API: &str =
@@ -33,10 +53,64 @@ struct GhRelease {
     published_at: Option<String>,
 }
 
-/// 解析 `v1.3.3` / `1.3.10` / `v1.4.0-beta.1` 的核心三段版本号 `(major, minor, patch)`。
-pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreId {
+    Num(u64),
+    Str(String),
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (PreId::Num(a), PreId::Num(b)) => a.cmp(b),
+            // SemVer 2.0.0: 纯数字标识符权重低于非数字标识符
+            (PreId::Num(_), PreId::Str(_)) => Ordering::Less,
+            (PreId::Str(_), PreId::Num(_)) => Ordering::Greater,
+            (PreId::Str(a), PreId::Str(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreId>, // 空代表正式稳定版；非空代表预发布版（权重低于同号正式版）
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver_full(tag: &str) -> Option<SemVer> {
     let s = tag.trim().trim_start_matches(['v', 'V']);
-    let core = s.split(['-', '+']).next().unwrap_or(s);
+    let no_build = s.split('+').next().unwrap_or(s);
+    let (core, pre_raw) = match no_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (no_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
@@ -44,11 +118,34 @@ pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    let mut pre = Vec::new();
+    if let Some(p) = pre_raw {
+        if p.is_empty() {
+            return None;
+        }
+        for tok in p.split('.') {
+            if tok.is_empty() {
+                return None;
+            }
+            if tok.bytes().all(|b| b.is_ascii_digit()) {
+                pre.push(PreId::Num(tok.parse::<u64>().ok()?));
+            } else {
+                pre.push(PreId::Str(tok.to_string()));
+            }
+        }
+    }
+    Some(SemVer { major, minor, patch, pre })
 }
 
+/// 解析 `v1.3.3` / `1.3.10` / `v1.4.0-beta.1` 的核心三段版本号 `(major, minor, patch)`。
+pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let v = parse_semver_full(tag)?;
+    Some((v.major, v.minor, v.patch))
+}
+
+/// 按 SemVer 2.0.0 规则比较版本（含预发布后缀：`1.4.0 > 1.4.0-beta.10 > 1.4.0-beta.2`）。
 pub fn compare_semver(a: &str, b: &str) -> Option<Ordering> {
-    Some(parse_semver(a)?.cmp(&parse_semver(b)?))
+    Some(parse_semver_full(a)?.cmp(&parse_semver_full(b)?))
 }
 
 /// 若 `latest_tag` 严格高于 `current` 则返回 `true`。
@@ -251,6 +348,12 @@ mod tests {
         assert!(is_newer("v1.3.10", "1.3.3"));
         assert!(is_newer("v1.4.0", "1.3.9"));
         assert!(is_newer("v2.0.0", "1.9.9"));
+        // SemVer 2.0.0 预发布排序
+        assert!(is_newer("v1.4.0", "1.4.0-beta.1"));
+        assert!(!is_newer("v1.4.0-beta.1", "1.4.0"));
+        assert!(is_newer("v1.4.0-beta.10", "1.4.0-beta.2"));
+        assert!(is_newer("v1.4.0-rc.1", "1.4.0-beta.9"));
+        assert!(!is_newer("v1.4.0-alpha.1", "1.4.0-alpha.1"));
     }
 
     #[test]

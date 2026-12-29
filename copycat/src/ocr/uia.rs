@@ -320,7 +320,10 @@ unsafe fn elem_text(
                 if let Ok(t) = range.GetText(TEXT_PATTERN_CAP as i32) {
                     let s = bstr_string(&t);
                     let trimmed = s.trim();
-                    if !trimmed.is_empty() && trimmed.contains('\n') && s.chars().count() < TEXT_PATTERN_CAP {
+                    if !trimmed.is_empty()
+                        && trimmed.contains('\n')
+                        && is_text_pattern_untruncated(&s, TEXT_PATTERN_CAP)
+                    {
                         return Some((trimmed.to_string(), true));
                     }
                 }
@@ -336,6 +339,11 @@ unsafe fn elem_text(
         }
     }
     None
+}
+
+/// Windows `TextPatternRange::GetText(maxLength)` 按 UTF-16 码元计上限（非 Rust `chars().count()`）。
+fn is_text_pattern_untruncated(s: &str, cap_utf16: usize) -> bool {
+    s.encode_utf16().count() < cap_utf16
 }
 
 fn is_anchor_label(t: &str) -> bool {
@@ -576,5 +584,17 @@ mod tests {
         assert_eq!(build_text(&mut pieces), "提示：安装包目前未购置代码签名证书。");
         assert!(is_anchor_label("Permalink: 下载与使用"));
         assert!(!is_anchor_label("Releases"));
+    }
+
+    #[test]
+    fn text_pattern_cap_uses_utf16_units() {
+        // 2048 个 Emoji = 2048 chars，但占 4096 UTF-16 码元（已触及上限，旧实现误判未截断）
+        let exact_cap = "😀".repeat(2048);
+        assert_eq!(exact_cap.chars().count(), 2048);
+        assert_eq!(exact_cap.encode_utf16().count(), 4096);
+        assert!(!is_text_pattern_untruncated(&exact_cap, 4096));
+
+        let under_cap = "😀".repeat(2047);
+        assert!(is_text_pattern_untruncated(&under_cap, 4096));
     }
 }

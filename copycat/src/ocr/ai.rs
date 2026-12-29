@@ -210,22 +210,24 @@ pub struct BatchTranslateResult {
     pub model: String,
 }
 
-/// 检测上游接口是否返回了内容安全审核 / 拒译错误（例如智谱 `1301`、OpenAI/Azure `content_filter`、阿里云 `data_inspection_failed`、HTTP `451`）。
+/// 检测上游接口是否返回了内容安全审核 / 拒译错误（仅匹配结构化错误码与明确短语，避免误伤普通报错）。
 fn is_content_filter_error(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
     [
         "content_filter",
         "content_management_policy",
         "data_inspection_failed",
+        "moderation_blocked",
+        "safety_filter",
         "\"1301\"",
         "code\":\"1301",
         "code\":1301",
         "code\": 1301",
-        "不安全或敏感",
-        "敏感内容",
-        "返回 451",
-        "safety",
-        "moderation",
+        "系统检测到输入或生成内容可能包含不安全",
+        "输入或生成内容可能包含不安全或敏感内容",
+        "翻译接口返回 451",
+        "ai 接口返回 451",
+        "against my content policy",
     ]
     .iter()
     .any(|k| low.contains(k))
@@ -282,9 +284,10 @@ fn is_retryable_error(msg: &str) -> bool {
                 return is_retryable_status(code);
             }
         }
+        return false;
     }
-    // 非 HTTP 状态错误（超时/断连/瞬时 JSON 解析问题）允许重试一次
-    true
+    // 仅重试明确的瞬时网络/读取错误；JSON 解析失败等确定性错误快速失败，不浪费延迟与 Token。
+    msg.starts_with("翻译请求失败:") || msg.starts_with("读取响应失败:")
 }
 
 #[derive(Deserialize)]
@@ -1973,5 +1976,26 @@ mod tests {
             "https://api.example.com:443"
         );
         assert_eq!(endpoint_origin("http://[::1]:11434/v1"), "http://[::1]:11434");
+    }
+
+    #[test]
+    fn retry_and_content_filter_matchers_are_strict() {
+        // 仅瞬时 HTTP 状态或网络/IO 读取错误重试；确定性解析错误与 400/401 不重试
+        assert!(is_retryable_error("翻译接口返回 429: too many requests"));
+        assert!(is_retryable_error("翻译接口返回 503: service unavailable"));
+        assert!(is_retryable_error("翻译请求失败: timed out"));
+        assert!(is_retryable_error("读取响应失败: unexpected eof"));
+        assert!(!is_retryable_error("翻译接口返回 400: bad request"));
+        assert!(!is_retryable_error("翻译接口返回 401: unauthorized"));
+        assert!(!is_retryable_error("译文 JSON 对象解析失败: key must be a string"));
+        assert!(!is_retryable_error("翻译接口触发 content_filter 拒译"));
+
+        // 内容审核匹配仅认结构化错误码与明确短语，不误伤包含 safety/moderation/敏感内容 的普通报错
+        assert!(is_content_filter_error(r#"翻译接口返回 400: {"error":{"code":"1301","message":"系统检测到输入或生成内容可能包含不安全或敏感内容"}}"#));
+        assert!(is_content_filter_error("翻译接口触发 content_filter 拒译"));
+        assert!(is_content_filter_error("翻译接口返回 451: unavailable"));
+        assert!(!is_content_filter_error("翻译接口返回 400: parameter safety_mode invalid"));
+        assert!(!is_content_filter_error("翻译接口返回 400: moderation endpoint deprecated"));
+        assert!(!is_content_filter_error("翻译接口返回 400: 敏感内容词典配置错误"));
     }
 }

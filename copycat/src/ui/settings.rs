@@ -271,8 +271,20 @@ pub fn fetch_models(hwnd: HWND, base_url: String, api_key: String, allow_insecur
 
 /// 后台线程检查 GitHub Releases 最新版本，完成后回传至设置页。
 pub fn check_update(hwnd: HWND) {
+    let Some(guard) = crate::core::update::try_begin_check() else {
+        let payload = json!({
+            "kind": "update",
+            "ok": true,
+            "has_update": false,
+            "message": "正在检查更新，请稍候…",
+        })
+        .to_string();
+        unsafe { post_result(hwnd, payload) };
+        return;
+    };
     let h_val = hwnd.0 as isize;
     std::thread::spawn(move || {
+        let _guard = guard;
         let payload = match crate::core::update::check_latest() {
             Ok(info) => {
                 crate::core::log::log(&format!(

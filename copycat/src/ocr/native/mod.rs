@@ -365,7 +365,7 @@ fn split_wide_crop_ranges(rgb: &[u8], w: usize, h: usize, max_seg_src_w: usize) 
             if lo >= hi {
                 return None;
             }
-            let mut best_x = None;
+            let mut best_x: Option<usize> = None;
             let mut best_score = u32::MAX;
             for x in lo..hi {
                 let c_ink = col_ink[x];
@@ -373,12 +373,19 @@ fn split_wide_crop_ranges(rgb: &[u8], w: usize, h: usize, max_seg_src_w: usize) 
                     continue;
                 }
                 let score = col_ink[x.saturating_sub(1)] + c_ink + col_ink[(x + 1).min(w - 1)];
-                if score <= max_valley_score && score < best_score {
+                if score > max_valley_score {
+                    continue;
+                }
+                let better = match best_x {
+                    None => true,
+                    Some(bx) => {
+                        score < best_score
+                            || (score == best_score && x.abs_diff(target) < bx.abs_diff(target))
+                    }
+                };
+                if better {
                     best_score = score;
                     best_x = Some(x);
-                    if score == 0 {
-                        // 从右向左也可；此处取首个纯空谷底后再向右取靠目标最近的一个
-                    }
                 }
             }
             best_x
@@ -1089,5 +1096,21 @@ mod tests {
         assert_eq!(segs.len(), 2);
         assert!(segs[0].1 >= 175 && segs[0].1 < 190, "split at {:?}", segs);
         assert_eq!(segs[1], (segs[0].1, w));
+
+        // 3) 同分为 0 的两处纯空白谷底（x=130..136 远离 target=200，x=196..204 紧贴 target=200）：应取靠 target 最近者
+        let mut two_gaps = solid.clone();
+        for (a, b) in [(130usize, 136usize), (196usize, 204usize)] {
+            for x in a..b {
+                for y in 0..h {
+                    let i = (y * w + x) * 3;
+                    two_gaps[i] = 255;
+                    two_gaps[i + 1] = 255;
+                    two_gaps[i + 2] = 255;
+                }
+            }
+        }
+        let segs2 = split_wide_crop_ranges(&two_gaps, w, h, 200);
+        assert_eq!(segs2.len(), 2);
+        assert!(segs2[0].1 >= 196 && segs2[0].1 < 204, "expected gap near target=200, got {:?}", segs2);
     }
 }

@@ -237,7 +237,13 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         tray::ID_SETTINGS => mainwin::open_settings(hwnd),
         tray::ID_RELOAD => reload_config(hwnd),
         tray::ID_CHECK_UPDATE => {
-            std::thread::spawn(|| {
+            let Some(guard) = crate::core::update::try_begin_check() else {
+                let (x, y) = hook::cursor_pos();
+                toast::show("正在检查更新，请稍候…", true, x, y, 1400);
+                return;
+            };
+            std::thread::spawn(move || {
+                let _guard = guard;
                 let (x, y) = hook::cursor_pos();
                 match crate::core::update::check_latest() {
                     Ok(info) if info.has_update => {

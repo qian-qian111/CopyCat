@@ -141,6 +141,7 @@ struct OverlayState {
     source_rect: RECT,
     initial_fg: isize,
     start_wheel_seq: u64,
+    last_is_auto: bool,
 }
 
 static H_OVERLAY: AtomicIsize = AtomicIsize::new(0);
@@ -159,6 +160,7 @@ static STATE: Mutex<OverlayState> = Mutex::new(OverlayState {
     source_rect: RECT { left: 0, top: 0, right: 0, bottom: 0 },
     initial_fg: 0,
     start_wheel_seq: 0,
+    last_is_auto: false,
 });
 
 #[inline]
@@ -702,6 +704,8 @@ unsafe fn render_overlay(hwnd: HWND) {
     };
 
     // 拆分正交卡片与倾斜旋转卡片：正交卡片做重叠中线切分；倾斜卡片独立做旋转绘制防叠字
+    let is_auto = STATE.lock().map(|g| g.last_is_auto).unwrap_or(false);
+    let mut tilted_rendered = 0usize;
     let mut items: Vec<(RECT, &TextBlock, &str)> = Vec::with_capacity(blocks.len());
     let mut tilted: Vec<(&TextBlock, &str, crate::ocr::types::LineRot)> = Vec::new();
     for b in &blocks {
@@ -851,6 +855,7 @@ unsafe fn render_overlay(hwnd: HWND) {
             _ => ((rot.minor * 0.78).round() as i32 + delta_px).clamp(min_px, max_px),
         };
         let Some((fpx, draw_rc)) = measure_fit_font(local_rc, text, min_px, target_hi) else {
+            overflow_skipped += 1;
             continue;
         };
         let mut local = vec![0u8; local_bytes];
@@ -886,6 +891,30 @@ unsafe fn render_overlay(hwnd: HWND) {
             rot.cy - oy as f32,
             rot.angle_deg,
         );
+        tilted_rendered += 1;
+    }
+
+    let actual_rendered = fitted.len() + tilted_rendered;
+    if actual_rendered == 0 {
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(dc);
+        if overflow_skipped > 0 {
+            crate::core::log::log(&format!(
+                "translate overlay all {overflow_skipped} block(s) overflowed — hiding empty overlay"
+            ));
+            hide();
+            if !is_auto {
+                crate::ui::toast::show(
+                    "译文过长无法放进原框，已保留原图（可调小字号）",
+                    true,
+                    ox + w / 2,
+                    oy + h,
+                    2800,
+                );
+            }
+        }
+        return;
     }
 
     push_layered_window(hwnd, ox, oy, w, h, dc);
@@ -1484,6 +1513,17 @@ pub fn update_auto_lock_fp(fp: Option<[u8; 64]>) {
     }
 }
 
+/// Smart Lock 遇 OCR 忙碌时重新标记待重译并轻度退避，避免本次滚停翻译被静默丢弃。
+pub fn defer_auto_retranslate() {
+    if let Ok(mut g) = AUTO_LOCK.lock() {
+        if let Some(lock) = g.as_mut() {
+            lock.pending_retranslate = true;
+            // 留出短退避避免轮询线程在 OCR_BUSY 期间高频空转
+            lock.last_wheel_time = std::time::Instant::now();
+        }
+    }
+}
+
 pub fn auto_lock_last_fp() -> Option<[u8; 64]> {
     AUTO_LOCK.lock().ok()?.as_ref()?.last_fingerprint
 }
@@ -1633,7 +1673,8 @@ fn resolve_vertical_overlaps<T>(items: &mut [(RECT, T, &str)]) {
 }
 
 /// 线程安全：更新有效译文块并投递 UI 线程弹出原位覆盖层。
-/// 返回 `(实际渲染块数, 因译文与原文相同或无中文而跳过的块数)`。
+/// 注意：返回的是 `(符合条件送去绘制的块数, 跳过未变化/无中文块数)`；
+/// 实际字体测量时若全部块均因过长溢出跳过，`render_overlay()` 会自动隐藏空层并轻提示用户。
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     origin_x: i32,
@@ -1644,6 +1685,7 @@ pub fn show(
     source_hwnd: isize,
     source_rect: RECT,
     initial_fg: isize,
+    is_auto: bool,
 ) -> (usize, usize) {
     let h_ov = H_OVERLAY.load(Ordering::SeqCst);
     let mut usable: Vec<TextBlock> = Vec::with_capacity(blocks.len());
@@ -1677,6 +1719,7 @@ pub fn show(
         g.source_rect = source_rect;
         g.initial_fg = initial_fg;
         g.start_wheel_seq = wheel;
+        g.last_is_auto = is_auto;
     }
     VISIBLE.store(true, Ordering::SeqCst);
     unsafe {
