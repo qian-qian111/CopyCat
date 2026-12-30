@@ -436,6 +436,34 @@ fn join_segment_texts(parts: &[String]) -> String {
     out
 }
 
+/// 判定逐行韩文重试结果是否优于原中/英/日识别结果（严格要求 Hangul 证据与置信度余量，防误劫持）。
+fn should_replace_line_with_korean(
+    def: Option<(&str, f32)>,
+    kr: Option<(&str, f32)>,
+) -> bool {
+    let Some((kr_text, kr_conf)) = kr else {
+        return false;
+    };
+    let kr_hangul = kr_text
+        .chars()
+        .filter(|&c| ('\u{AC00}'..='\u{D7AF}').contains(&c))
+        .count();
+    match def {
+        None => kr_hangul >= 2 || (kr_hangul >= 1 && kr_conf >= 0.82),
+        Some((def_text, def_conf)) => {
+            if kr_hangul < 2 {
+                return false;
+            }
+            let min_margin = if crate::ocr::blocks::has_kana(def_text) {
+                0.12
+            } else {
+                0.08
+            };
+            kr_conf > def_conf + min_margin
+        }
+    }
+}
+
 /// 执行纯 OCR 检测与识别（不做业务后处理），返回原始行及统计信息供 `pipeline` 评估与后处理。
 pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
     if frame.width <= 0 || frame.height <= 0 {
@@ -598,24 +626,43 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
     order.sort_by_key(|&i| crops[i].nw);
     let _ = line_seg_counts;
 
+    /// 本地 PP-OCRv5 识别模型逐行韩文重试阈值（auto 模式下低于此置信度的行也会尝试韩文模型）
+    const KR_RETRY_CONF: f32 = 0.85;
+
+    struct LineEval {
+        line: Option<PLine>,
+        low_chars: usize,
+        dropped_low_conf: bool,
+        empty_or_garbage: bool,
+    }
+
     let run_pass = |rec: &mut Session,
                     rec_in: &str,
-                    chars: &[String]|
-     -> Result<(Vec<PLine>, usize, f32, f32), String> {
+                    chars: &[String],
+                    line_mask: Option<&[bool]>|
+     -> Result<Vec<LineEval>, String> {
         let mut results: Vec<Option<(String, f32, usize)>> = vec![None; crops.len()];
+        let active_order: Vec<usize> = match line_mask {
+            None => order.clone(),
+            Some(mask) => order
+                .iter()
+                .copied()
+                .filter(|&ci| mask.get(crops[ci].line_idx).copied().unwrap_or(false))
+                .collect(),
+        };
         let mut idx = 0usize;
-        while idx < order.len() {
+        while idx < active_order.len() {
             let start = idx;
-            let min_w = crops[order[start]].nw;
+            let min_w = crops[active_order[start]].nw;
             idx += 1;
-            while idx < order.len() && (idx - start) < MAX_BATCH {
-                let w = crops[order[idx]].nw;
+            while idx < active_order.len() && (idx - start) < MAX_BATCH {
+                let w = crops[active_order[idx]].nw;
                 if w > (min_w as f32 * 1.5 + 32.0) as usize {
                     break;
                 }
                 idx += 1;
             }
-            let bucket = &order[start..idx];
+            let bucket = &active_order[start..idx];
             let batch_w = bucket.iter().map(|&ci| crops[ci].nw).max().unwrap_or(1);
             let bsz = bucket.len();
 
@@ -669,13 +716,15 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
             }
         }
 
-        let mut lines = Vec::new();
-        let mut dropped_low_conf = 0usize;
-        let mut total_chars = 0usize;
-        let mut total_low_chars = 0usize;
-        let mut min_line_conf = 1.0f32;
+        let mut evals = Vec::with_capacity(line_boxes.len());
         for (li, mut segs) in seg_buckets.into_iter().enumerate() {
             if segs.is_empty() {
+                evals.push(LineEval {
+                    line: None,
+                    low_chars: 0,
+                    dropped_low_conf: false,
+                    empty_or_garbage: false,
+                });
                 continue;
             }
             segs.sort_by_key(|s| s.0);
@@ -697,6 +746,12 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
             let text = join_segment_texts(&parts);
             let conf = if w_sum > 0 { conf_sum / w_sum as f32 } else { 0.0 };
             if text.trim().is_empty() || rec::is_garbage(&text) {
+                evals.push(LineEval {
+                    line: None,
+                    low_chars: 0,
+                    dropped_low_conf: false,
+                    empty_or_garbage: true,
+                });
                 continue;
             }
             let threshold = if rec::is_kept_single_symbol(&text) {
@@ -705,82 +760,123 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
                 MIN_CONF
             };
             if conf < threshold {
-                dropped_low_conf += 1;
+                evals.push(LineEval {
+                    line: None,
+                    low_chars: 0,
+                    dropped_low_conf: true,
+                    empty_or_garbage: false,
+                });
                 continue;
             }
             let rconf = (conf * 1000.0).round() / 1000.0;
-            total_chars += text.chars().count();
-            total_low_chars += low_chars;
-            if !rec::is_kept_single_symbol(&text) && rconf < min_line_conf {
-                min_line_conf = rconf;
-            }
             let ob = line_boxes[li];
-            lines.push(PLine {
-                text,
-                left: ob[0],
-                top: ob[1],
-                right: ob[2],
-                bottom: ob[3],
-                conf: rconf,
-                rot: line_rots[li],
+            evals.push(LineEval {
+                line: Some(PLine {
+                    text,
+                    left: ob[0],
+                    top: ob[1],
+                    right: ob[2],
+                    bottom: ob[3],
+                    conf: rconf,
+                    rot: line_rots[li],
+                }),
+                low_chars,
+                dropped_low_conf: false,
+                empty_or_garbage: false,
             });
         }
-        let low_char_ratio = if total_chars > 0 {
-            total_low_chars as f32 / total_chars as f32
-        } else {
-            0.0
-        };
-        let eff_min_line_conf = if lines.is_empty() { 0.0 } else { min_line_conf };
-        Ok((lines, dropped_low_conf, low_char_ratio, eff_min_line_conf))
+        Ok(evals)
     };
 
     let rec_lang = crate::core::config::current().ocr_rec_lang;
-    let (mut lines, mut dropped_low_conf, mut low_char_ratio, mut eff_min_line_conf) =
-        if rec_lang == "kr" && eng.kr_paths.is_some() {
-            if ensure_kr_loaded(eng)? {
-                let kr = eng.kr_rec.as_mut().unwrap();
-                run_pass(&mut kr.session, kr.input.as_str(), &kr.chars)?
-            } else {
-                run_pass(&mut eng.rec, eng.rec_in.as_str(), &eng.chars)?
-            }
+    let mut evals = if rec_lang == "kr" && eng.kr_paths.is_some() {
+        if ensure_kr_loaded(eng)? {
+            let kr = eng.kr_rec.as_mut().unwrap();
+            run_pass(&mut kr.session, kr.input.as_str(), &kr.chars, None)?
         } else {
-            run_pass(&mut eng.rec, eng.rec_in.as_str(), &eng.chars)?
-        };
+            run_pass(&mut eng.rec, eng.rec_in.as_str(), &eng.chars, None)?
+        }
+    } else {
+        run_pass(&mut eng.rec, eng.rec_in.as_str(), &eng.chars, None)?
+    };
 
-    // auto 模式：中/英/日 识别遇到高丢弃率且本地存在韩文识别模型时，复用同一批 crops 零成本重跑韩文识别
+    // auto 模式：按行筛选丢弃/低置信候选，仅对这些 crops 复用韩文识别模型重试，
+    // 既能救回混排图（EN+JP+KR）里的单个韩文气泡与单行韩文截图，也不破坏其余中/英/日行。
     if rec_lang == "auto" && eng.kr_paths.is_some() {
-        let low_recall = total_boxes >= 2
-            && ((dropped_low_conf >= 1 && dropped_low_conf * 2 >= total_boxes)
-                || lines.is_empty()
-                || (total_boxes >= 4 && lines.len() * 2 < total_boxes));
-        if low_recall {
-            let def_kept = lines.len();
-            let def_conf_sum: f32 = lines.iter().map(|l| l.conf).sum();
+        let mut mask = vec![false; evals.len()];
+        let mut cand_count = 0usize;
+        for (li, ev) in evals.iter().enumerate() {
+            let retry = ev.dropped_low_conf
+                || ev.empty_or_garbage
+                || ev.line.as_ref().is_some_and(|l| l.conf < KR_RETRY_CONF);
+            if retry {
+                mask[li] = true;
+                cand_count += 1;
+            }
+        }
+        if cand_count > 0 {
             if let Ok(true) = ensure_kr_loaded(eng) {
                 let kr = eng.kr_rec.as_mut().unwrap();
-                if let Ok((kr_lines, kr_drop, kr_lcr, kr_min)) =
-                    run_pass(&mut kr.session, kr.input.as_str(), &kr.chars)
+                if let Ok(kr_evals) =
+                    run_pass(&mut kr.session, kr.input.as_str(), &kr.chars, Some(&mask))
                 {
-                    let kr_hangul: usize = kr_lines
-                        .iter()
-                        .flat_map(|l| l.text.chars())
-                        .filter(|&c| ('\u{AC00}'..='\u{D7AF}').contains(&c))
-                        .count();
-                    let kr_conf_sum: f32 = kr_lines.iter().map(|l| l.conf).sum();
-                    if kr_hangul >= 2 && (kr_lines.len() > def_kept || kr_conf_sum > def_conf_sum + 0.3) {
+                    let mut replaced = 0usize;
+                    let mut hangul_total = 0usize;
+                    for (li, kr_ev) in kr_evals.into_iter().enumerate() {
+                        if !mask[li] {
+                            continue;
+                        }
+                        if should_replace_line_with_korean(
+                            evals[li].line.as_ref().map(|l| (l.text.as_str(), l.conf)),
+                            kr_ev.line.as_ref().map(|l| (l.text.as_str(), l.conf)),
+                        ) {
+                            if let Some(ref kl) = kr_ev.line {
+                                hangul_total += kl
+                                    .text
+                                    .chars()
+                                    .filter(|&c| ('\u{AC00}'..='\u{D7AF}').contains(&c))
+                                    .count();
+                            }
+                            evals[li] = kr_ev;
+                            replaced += 1;
+                        }
+                    }
+                    if replaced > 0 {
                         crate::core::log::log(&format!(
-                            "ocr auto-rec switched to korean (lines: {def_kept} -> {}, hangul={kr_hangul}, drop: {dropped_low_conf} -> {kr_drop})",
-                            kr_lines.len()
+                            "ocr auto-rec korean per-line merge: replaced={replaced}/{cand_count} (total_lines={}, hangul={hangul_total})",
+                            evals.len()
                         ));
-                        lines = kr_lines;
-                        dropped_low_conf = kr_drop;
-                        low_char_ratio = kr_lcr;
-                        eff_min_line_conf = kr_min;
                     }
                 }
             }
         }
     }
+
+    let mut lines = Vec::new();
+    let mut dropped_low_conf = 0usize;
+    let mut total_chars = 0usize;
+    let mut total_low_chars = 0usize;
+    let mut min_line_conf = 1.0f32;
+    for ev in evals {
+        if ev.dropped_low_conf {
+            dropped_low_conf += 1;
+            continue;
+        }
+        if let Some(l) = ev.line {
+            total_chars += l.text.chars().count();
+            total_low_chars += ev.low_chars;
+            if !rec::is_kept_single_symbol(&l.text) && l.conf < min_line_conf {
+                min_line_conf = l.conf;
+            }
+            lines.push(l);
+        }
+    }
+    let low_char_ratio = if total_chars > 0 {
+        total_low_chars as f32 / total_chars as f32
+    } else {
+        0.0
+    };
+    let eff_min_line_conf = if lines.is_empty() { 0.0 } else { min_line_conf };
 
     Ok(RawOcrOutput {
         lines,
@@ -1067,6 +1163,119 @@ mod tests {
         .unwrap();
     }
 
+    /// 日漫难例 + 英/日/韩混排单图 + 单行韩文实测（默认忽略，手动运行）
+    #[test]
+    #[ignore]
+    fn jp_manga_eval_pipeline() {
+        let ws = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let dll = ws.join("copycat/runtime/onnxruntime.dll");
+        std::env::set_var("COPYCAT_ORT_DLL", &dll);
+        assert!(available(), "native engine unavailable");
+        warmup().expect("warmup");
+
+        let dir = ws.join("_tools/jp_manga_eval");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                .unwrap();
+        let mut results = Vec::new();
+        for c in manifest["cases"].as_array().unwrap() {
+            let id = c["id"].as_str().unwrap();
+            let file = c["file"].as_str().unwrap();
+            let frame = load_png_frame(&dir.join(file));
+            let t = std::time::Instant::now();
+            let raw = recognize_raw(&frame).expect("recognize_raw");
+            let ms = t.elapsed().as_millis() as u64;
+            let lines: Vec<String> = raw.lines.iter().map(|l| l.text.clone()).collect();
+            let joined = lines.join("\n");
+            let expects: Vec<String> = c["expect_contains"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_str().unwrap().to_string())
+                .collect();
+            let missed: Vec<String> = expects
+                .iter()
+                .filter(|k| !joined.contains(k.as_str()))
+                .cloned()
+                .collect();
+            let hangul = joined
+                .chars()
+                .filter(|&ch| ('\u{AC00}'..='\u{D7AF}').contains(&ch))
+                .count();
+            let kana = joined
+                .chars()
+                .filter(|&ch| crate::ocr::blocks::has_kana(&ch.to_string()))
+                .count();
+            eprintln!(
+                "JP {id:18} {ms:3}ms boxes={} kept={} drop={} vt={} kana={kana} hangul={hangul} hit={}/{}\n  lines={lines:?}\n  missed={missed:?}",
+                raw.total_boxes,
+                raw.lines.len(),
+                raw.dropped_low_conf,
+                raw.has_vertical,
+                expects.len() - missed.len(),
+                expects.len(),
+            );
+            results.push(serde_json::json!({
+                "id": id,
+                "ms": ms,
+                "boxes": raw.total_boxes,
+                "kept": raw.lines.len(),
+                "drop": raw.dropped_low_conf,
+                "has_vertical": raw.has_vertical,
+                "kana": kana,
+                "hangul": hangul,
+                "lines": lines,
+                "missed": missed,
+            }));
+        }
+        // 可选附加单图回归（通过 COPYCAT_EXTRA_EVAL_IMG 传入绝对路径）
+        if let Ok(extra) = std::env::var("COPYCAT_EXTRA_EVAL_IMG") {
+            let mix = std::path::PathBuf::from(&extra);
+            if mix.is_file() {
+                let frame = load_png_frame(&mix);
+                let t = std::time::Instant::now();
+                let raw = recognize_raw(&frame).expect("recognize_raw extra");
+                let ms = t.elapsed().as_millis() as u64;
+                let lines: Vec<String> = raw.lines.iter().map(|l| l.text.clone()).collect();
+                let joined = lines.join("\n");
+                let hangul = joined
+                    .chars()
+                    .filter(|&ch| ('\u{AC00}'..='\u{D7AF}').contains(&ch))
+                    .count();
+                let kana = joined
+                    .chars()
+                    .filter(|&ch| crate::ocr::blocks::has_kana(&ch.to_string()))
+                    .count();
+                let blks = crate::ocr::blocks::build_blocks(&raw.lines, &frame, 0, 0);
+                eprintln!(
+                    "JP extra {:18} {ms:3}ms boxes={} kept={} drop={} blocks={} kana={kana} hangul={hangul}\n  lines={lines:?}",
+                    mix.file_name().unwrap_or_default().to_string_lossy(),
+                    raw.total_boxes,
+                    raw.lines.len(),
+                    raw.dropped_low_conf,
+                    blks.len(),
+                );
+            }
+        }
+        // 打印 furigana 过滤后的 blocks 数，验证翻译层零重复小气泡
+        let furi_p = dir.join("jp_furigana.png");
+        if furi_p.is_file() {
+            let frame = load_png_frame(&furi_p);
+            let raw = recognize_raw(&frame).expect("recognize_raw furi");
+            let blks = crate::ocr::blocks::build_blocks(&raw.lines, &frame, 0, 0);
+            let btexts: Vec<String> = blks.iter().map(|b| b.text.clone()).collect();
+            eprintln!("JP furigana blocks={} texts={btexts:?}", blks.len());
+        }
+        std::fs::write(
+            dir.join("result_jp_eval.json"),
+            serde_json::to_string_pretty(&results).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn split_wide_crop_never_slices_solid_ink_but_splits_real_gap() {
         let (w, h) = (320usize, 24usize);
@@ -1112,5 +1321,33 @@ mod tests {
         let segs2 = split_wide_crop_ranges(&two_gaps, w, h, 200);
         assert_eq!(segs2.len(), 2);
         assert!(segs2[0].1 >= 196 && segs2[0].1 < 204, "expected gap near target=200, got {:?}", segs2);
+    }
+
+    #[test]
+    fn korean_per_line_replacement_requires_hangul_and_margin() {
+        // 原行被丢弃/为空：>=2 个韩文音节直接采用；单音节需 >=0.82
+        assert!(should_replace_line_with_korean(None, Some(("잠깐만", 0.78))));
+        assert!(should_replace_line_with_korean(None, Some(("응", 0.85))));
+        assert!(!should_replace_line_with_korean(None, Some(("응", 0.70))));
+        assert!(!should_replace_line_with_korean(None, Some(("ABC", 0.99))));
+
+        // 原行已被保留但置信度偏低：必须有 >=2 个韩文音节且显著高于原置信度
+        assert!(should_replace_line_with_korean(
+            Some(("E_1", 0.68)),
+            Some(("안녕!", 0.95))
+        ));
+        assert!(!should_replace_line_with_korean(
+            Some(("公式", 0.76)),
+            Some(("공식", 0.81))
+        ));
+        // 原行含假名时要求更高余量（+0.12），避免误替换低清日文行
+        assert!(!should_replace_line_with_korean(
+            Some(("またね", 0.76)),
+            Some(("마타네", 0.86))
+        ));
+        assert!(should_replace_line_with_korean(
+            Some(("またね", 0.72)),
+            Some(("마타네", 0.95))
+        ));
     }
 }

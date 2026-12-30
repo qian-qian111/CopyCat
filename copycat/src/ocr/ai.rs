@@ -800,23 +800,25 @@ pub fn translate_blocks_with_stats(
         // 遇内容审核拒译时自动二分拆分：保住同批中无辜句子，仅隔离拒译单条；其余仅对瞬时错误重试一次
         for (off, chunk, err) in failed_chunks {
             if is_content_filter_error(&err) {
-                let (isolated, iso_flags) =
+                let (isolated, iso_flags, fuse_tripped) =
                     fetch_chunk_isolating_refusals(&url, &api_key, &model, chunk, target_name, &gloss_str, &ctx_str);
                 let ref_n = iso_flags.iter().filter(|&&f| f).count();
+                let mut chunk_ok = false;
                 for (j, (val, is_ref)) in isolated.into_iter().zip(iso_flags.into_iter()).enumerate() {
                     if val.is_some() {
                         any_ok = true;
+                        chunk_ok = true;
                     }
                     merged[off + j] = val;
                     refused_flags[off + j] = is_ref;
                 }
-                if ref_n > 0 {
+                if ref_n > 0 || fuse_tripped {
                     crate::core::log::log(&format!(
-                        "translate chunk content-filter isolated: refused={ref_n}/{} (off={off})",
+                        "translate chunk content-filter isolated: refused={ref_n}/{} fuse_tripped={fuse_tripped} (off={off})",
                         chunk.len()
                     ));
                 }
-                if first_err.is_none() && ref_n == chunk.len() {
+                if first_err.is_none() && (ref_n == chunk.len() || (fuse_tripped && !chunk_ok)) {
                     first_err = Some("内容被上游 AI 审核拦截拒译".into());
                 }
                 continue;
@@ -949,8 +951,102 @@ pub fn translate_blocks_with_stats(
     })
 }
 
+/// 单批内容审核二分隔离的额外请求预算上限（可完整分离 8 条里的 2 条分散拒译）
+const MAX_BISECT_REQUESTS: usize = 10;
+/// 连续单条触发审核拒译的熔断阈值（达到后停止继续探测剩余兄弟分片，避免全批拒译打出 15 次请求）
+const MAX_CONSEC_LEAF_REFUSALS: usize = 4;
+
+struct BisectState {
+    budget: usize,
+    consec_leaf_refusals: usize,
+    fuse_tripped: bool,
+}
+
+fn isolate_refusals_with<F>(
+    chunk_len: usize,
+    fetch: &mut F,
+) -> (Vec<Option<String>>, Vec<bool>, bool)
+where
+    F: FnMut(std::ops::Range<usize>) -> Result<Vec<Option<String>>, String>,
+{
+    let mut state = BisectState {
+        budget: MAX_BISECT_REQUESTS,
+        consec_leaf_refusals: 0,
+        fuse_tripped: false,
+    };
+    let (out, refused) = isolate_refusals_range(0, chunk_len, fetch, &mut state);
+    (out, refused, state.fuse_tripped)
+}
+
+fn isolate_refusals_range<F>(
+    lo: usize,
+    hi: usize,
+    fetch: &mut F,
+    state: &mut BisectState,
+) -> (Vec<Option<String>>, Vec<bool>)
+where
+    F: FnMut(std::ops::Range<usize>) -> Result<Vec<Option<String>>, String>,
+{
+    let len = hi.saturating_sub(lo);
+    if len == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    if len == 1 {
+        return (vec![None], vec![true]);
+    }
+    let mid = lo + len / 2;
+    let mut out = vec![None; len];
+    let mut refused = vec![false; len];
+    for (base, sub_lo, sub_hi) in [(0usize, lo, mid), (mid - lo, mid, hi)] {
+        if state.fuse_tripped || state.budget == 0 {
+            state.fuse_tripped = true;
+            break;
+        }
+        state.budget -= 1;
+        match fetch(sub_lo..sub_hi) {
+            Ok(items) => {
+                if items.iter().any(|x| x.is_some()) {
+                    state.consec_leaf_refusals = 0;
+                }
+                for (j, v) in items.into_iter().enumerate() {
+                    if base + j < out.len() {
+                        out[base + j] = v;
+                    }
+                }
+            }
+            Err(e) if is_content_filter_error(&e) => {
+                if sub_hi - sub_lo == 1 {
+                    refused[base] = true;
+                    state.consec_leaf_refusals += 1;
+                    if state.consec_leaf_refusals >= MAX_CONSEC_LEAF_REFUSALS {
+                        state.fuse_tripped = true;
+                    }
+                } else {
+                    let (sub_out, sub_flags) =
+                        isolate_refusals_range(sub_lo, sub_hi, fetch, state);
+                    for (j, (v, is_ref)) in
+                        sub_out.into_iter().zip(sub_flags.into_iter()).enumerate()
+                    {
+                        out[base + j] = v;
+                        refused[base + j] = is_ref;
+                    }
+                }
+            }
+            // 遇 429 限流立即熔断停止二分轰炸；其余非审核错误留空计入 omitted_count，不虚报拒译
+            Err(e) => {
+                if e.contains("返回 429") {
+                    state.fuse_tripped = true;
+                    break;
+                }
+            }
+        }
+    }
+    (out, refused)
+}
+
 /// 当整批触发上游内容审核（如智谱 1301 / content_filter）时递归二分隔离：
-/// 避免 1 句敏感台词拖垮同批 7 句正常内容，返回 `(每项译文或 None, 每项是否确因内容审核被拒)`。
+/// 避免 1 句敏感台词拖垮同批 7 句正常内容，同时内置预算与连续拒译熔断防止全批拒译放大请求。
+/// 返回 `(每项译文或 None, 每项是否确因内容审核被拒, 是否触发熔断)`。
 fn fetch_chunk_isolating_refusals(
     url: &str,
     api_key: &str,
@@ -959,37 +1055,18 @@ fn fetch_chunk_isolating_refusals(
     target_name: &str,
     glossary: &str,
     rolling_ctx: &str,
-) -> (Vec<Option<String>>, Vec<bool>) {
-    if chunk.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    if chunk.len() == 1 {
-        return (vec![None], vec![true]);
-    }
-    let mid = chunk.len() / 2;
-    let mut out = vec![None; chunk.len()];
-    let mut refused = vec![false; chunk.len()];
-    for (base, sub) in [(0usize, &chunk[..mid]), (mid, &chunk[mid..])] {
-        match request_indexed_chunk(url, api_key, model, sub, target_name, glossary, rolling_ctx) {
-            Ok(items) => {
-                for (j, v) in items.into_iter().enumerate() {
-                    out[base + j] = v;
-                }
-            }
-            Err(e) if is_content_filter_error(&e) => {
-                let (sub_out, sub_flags) = fetch_chunk_isolating_refusals(
-                    url, api_key, model, sub, target_name, glossary, rolling_ctx,
-                );
-                for (j, (v, is_ref)) in sub_out.into_iter().zip(sub_flags.into_iter()).enumerate() {
-                    out[base + j] = v;
-                    refused[base + j] = is_ref;
-                }
-            }
-            // 非审核错误（如瞬时网络/5xx）不虚报为拒译，交由外层计入 omitted_count
-            Err(_) => {}
-        }
-    }
-    (out, refused)
+) -> (Vec<Option<String>>, Vec<bool>, bool) {
+    isolate_refusals_with(chunk.len(), &mut |range| {
+        request_indexed_chunk(
+            url,
+            api_key,
+            model,
+            &chunk[range],
+            target_name,
+            glossary,
+            rolling_ctx,
+        )
+    })
 }
 
 fn looks_like_echoed_prose(orig: &str, translated: &str) -> bool {
@@ -1997,5 +2074,64 @@ mod tests {
         assert!(!is_content_filter_error("翻译接口返回 400: parameter safety_mode invalid"));
         assert!(!is_content_filter_error("翻译接口返回 400: moderation endpoint deprecated"));
         assert!(!is_content_filter_error("翻译接口返回 400: 敏感内容词典配置错误"));
+    }
+
+    #[test]
+    fn bisect_isolates_bad_items_and_trips_fuse_on_all_refused_or_429() {
+        // 1) 8 条里仅 index=0 被审核拦截：6 次额外请求即可救回 7 条
+        let mut calls = 0usize;
+        let (out, flags, fused) = isolate_refusals_with(8, &mut |r| {
+            calls += 1;
+            if r.contains(&0) {
+                Err("翻译接口触发 content_filter 拒译".into())
+            } else {
+                Ok(r.map(|i| Some(format!("译{i}"))).collect())
+            }
+        });
+        assert_eq!(calls, 6);
+        assert!(!fused);
+        assert_eq!(flags, vec![true, false, false, false, false, false, false, false]);
+        assert!(out[0].is_none() && out[1..].iter().all(|x| x.is_some()));
+
+        // 2) 8 条全触发审核拦截：连续 4 条单条拒译即熔断（7 次额外请求，总计 8 次而非 15 次）
+        let mut calls_all = 0usize;
+        let (out_all, flags_all, fused_all) = isolate_refusals_with(8, &mut |_| {
+            calls_all += 1;
+            Err("翻译接口触发 content_filter 拒译".into())
+        });
+        assert_eq!(calls_all, 7);
+        assert!(fused_all);
+        assert_eq!(flags_all.iter().filter(|&&f| f).count(), 4);
+        assert_eq!(flags_all[4..], [false, false, false, false]);
+        assert!(out_all.iter().all(|x| x.is_none()));
+
+        // 3) 中途遇到 429 限流立即熔断且不虚报拒译
+        let mut calls_429 = 0usize;
+        let (_, flags_429, fused_429) = isolate_refusals_with(8, &mut |r| {
+            calls_429 += 1;
+            if r.start == 0 && r.len() == 4 {
+                Err("翻译接口返回 429: rate limit".into())
+            } else {
+                Ok(r.map(|i| Some(format!("译{i}"))).collect())
+            }
+        });
+        assert_eq!(calls_429, 1);
+        assert!(fused_429);
+        assert!(flags_429.iter().all(|&f| !f));
+
+        // 4) 2 条分散拒译（index=0 和 index=5）在预算 10 内完整隔离并救回其余 6 条
+        let mut calls_two = 0usize;
+        let (out_two, flags_two, fused_two) = isolate_refusals_with(8, &mut |r| {
+            calls_two += 1;
+            if r.contains(&0) || r.contains(&5) {
+                Err("翻译接口触发 content_filter 拒译".into())
+            } else {
+                Ok(r.map(|i| Some(format!("译{i}"))).collect())
+            }
+        });
+        assert_eq!(calls_two, 10);
+        assert!(!fused_two);
+        assert_eq!(flags_two, vec![true, false, false, false, false, true, false, false]);
+        assert_eq!(out_two.iter().filter(|x| x.is_some()).count(), 6);
     }
 }

@@ -258,6 +258,67 @@ fn is_contact_or_url_line(s: &str) -> bool {
                 .any(|ext| low.ends_with(ext)))
 }
 
+fn is_kana_only(s: &str) -> bool {
+    let mut kana = 0usize;
+    for c in s.chars() {
+        if c.is_whitespace() || "・･ー〜～（）()「」『』、。，．.…".contains(c) {
+            continue;
+        }
+        if ('\u{3040}'..='\u{309F}').contains(&c) || ('\u{30A0}'..='\u{30FF}').contains(&c) {
+            kana += 1;
+        } else {
+            return false;
+        }
+    }
+    kana >= 1
+}
+
+fn has_cjk_han(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+/// 判断第 `idx` 行是否为附着在显著更大的汉字主行上方（横排）或右侧（竖排）的振假名注音。
+fn is_furigana_line(idx: usize, lines: &[PLine]) -> bool {
+    let f = &lines[idx];
+    if !is_kana_only(&f.text) {
+        return false;
+    }
+    let fw = (f.right - f.left).max(1.0);
+    let fh = (f.bottom - f.top).max(1.0);
+    for (j, m) in lines.iter().enumerate() {
+        if j == idx || !has_cjk_han(&m.text) {
+            continue;
+        }
+        let mw = (m.right - m.left).max(1.0);
+        let mh = (m.bottom - m.top).max(1.0);
+        // 1) 横排振假名：位于主行紧上方，高度 <= 主行 0.76 倍（兼容 DBNet unclip 膨胀），水平重叠 >= 60% 且短于主行
+        let h_overlap = f.right.min(m.right) - f.left.max(m.left);
+        let v_gap = m.top - f.bottom;
+        if fh <= mh * 0.76
+            && fw <= mw * 0.85
+            && h_overlap >= fw * 0.60
+            && v_gap >= -mh * 0.20
+            && v_gap <= mh * 0.45
+        {
+            return true;
+        }
+        // 2) 竖排振假名：位于竖排主行紧右侧，宽度 <= 主列 0.76 倍，垂直重叠 >= 60% 且短于主列
+        if is_vertical_line(m) {
+            let v_overlap = f.bottom.min(m.bottom) - f.top.max(m.top);
+            let h_gap = f.left - m.right;
+            if fw <= mw * 0.76
+                && fh <= mh * 0.85
+                && v_overlap >= fh * 0.60
+                && h_gap >= -mw * 0.20
+                && h_gap <= mw * 0.45
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 将 `recognize_raw` 输出的 `PLine`（图像局部坐标）聚合成段落级 `TextBlock`（屏幕物理像素坐标）。
 /// - 竖排漫画列（`h > w * 1.45`）：按气泡相邻性聚合，并按日漫规范**从右向左**拼接文本、以列宽估算字号；
 /// - 横排正文（学术双栏 / 网页）：对同类正文放宽行距至 `0.68 * line_h`，同时保持元数据/标题/邮箱/URL 独立分块。
@@ -282,8 +343,12 @@ pub fn build_blocks(lines: &[PLine], frame: &Frame, origin_x: i32, origin_y: i32
     let mut vert_lines: Vec<&PLine> = Vec::new();
     let mut horiz_lines: Vec<&PLine> = Vec::new();
     let mut tilted_lines: Vec<&PLine> = Vec::new();
-    for l in lines {
+    for (i, l) in lines.iter().enumerate() {
         if l.text.trim().is_empty() {
+            continue;
+        }
+        // 过滤紧贴日文汉字主行上方/右侧的小号纯假名振假名（避免图内翻译生成重复小气泡）
+        if is_furigana_line(i, lines) {
             continue;
         }
         if l.rot.is_some_and(|r| r.angle_deg.abs() >= 5.0) {
@@ -794,5 +859,24 @@ mod tests {
         assert_eq!(pblks.len(), 2);
         assert_eq!(pblks[0].text, "1. Method Overview");
         assert!(pblks[1].text.contains("sparse routing over fixed blocks"));
+    }
+
+    #[test]
+    fn suppresses_horizontal_and_vertical_furigana_but_keeps_main_kana() {
+        let frame = mk_frame(640, 320, [255, 255, 255]);
+        let lines = vec![
+            mk_line("とうきょう", 110.0, 42.0, 178.0, 56.0),
+            mk_line("えき", 214.0, 42.0, 246.0, 56.0),
+            mk_line("今日は東京の駅へ行きます。", 60.0, 60.0, 460.0, 96.0),
+            mk_line("ドキドキ！", 60.0, 140.0, 220.0, 176.0), // 独立假名对白应保留
+            mk_line("しんぞう", 522.0, 70.0, 536.0, 128.0), // 竖排主列右侧振假名
+            mk_line("心臓が鳴る", 488.0, 50.0, 518.0, 210.0),
+        ];
+        let blks = build_blocks(&lines, &frame, 0, 0);
+        let texts: Vec<&str> = blks.iter().map(|b| b.text.as_str()).collect();
+        assert!(texts.contains(&"今日は東京の駅へ行きます。"), "got {texts:?}");
+        assert!(texts.contains(&"ドキドキ！"), "got {texts:?}");
+        assert!(texts.contains(&"心臓が鳴る"), "got {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("とうきょう") || t.contains("えき") || t.contains("しんぞう")), "furigana leaked: {texts:?}");
     }
 }

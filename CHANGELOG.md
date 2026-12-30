@@ -4,7 +4,28 @@
 
 ---
 
-## [v1.3.4] - 2026-12-29（修订版 · GitHub Latest）
+## [v1.3.5] - 2026-12-30（GitHub Latest）
+- **混语种单图与单行韩文逐行重试**（`ocr/native/mod.rs`）：
+  - `auto` 模式由原先“整图丢弃率过半才切换韩文模型”升级为**逐行候选重试**：仅对丢弃 / 空白 / 低置信度（`< 0.85`）的候选行复用 `crops` 单独调用韩文 `PP-OCRv5` 识别，并移除 `total_boxes >= 2` 限制以支持单行韩文截图。
+  - `should_replace_line_with_korean()` 要求明确的 Hangul 音节证据与置信度余量（保留行需 `>= 2` 音节且 `+0.08`，含假名行需 `+0.12`），避免误劫持中/英/日/公式行，也不破坏同一张图里原本准确的中/英/日识别结果。
+  - 新增可复用 `#[ignore]` 评测 `jp_manga_eval_pipeline`。
+- **全批审核拒译预算与熔断**（`ocr/ai.rs`）：
+  - `fetch_chunk_isolating_refusals()` 新增单批额外请求预算上限 `MAX_BISECT_REQUESTS = 10` 与连续单条拒译熔断阈值 `MAX_CONSEC_LEAF_REFUSALS = 4`，遇 `HTTP 429` 立即熔断停止轰炸。
+  - 熔断后未继续探测的分片保持 `omitted_count`（不虚报 `refused_count`）；整批零成功且已触发熔断时仍返回 `"内容被上游 AI 审核拦截拒译"`。
+  - 抽取纯函数 `isolate_refusals_with()` 并新增 4 组确定性单元测试（1 坏、2 分散坏、全 8 坏、429 熔断）。
+- **日漫振假名（furigana）去重过滤**（`ocr/blocks.rs`）：
+  - 仅在图内翻译建块阶段（`build_blocks()`，不影响剪贴板取字）过滤紧贴汉字主行上方（横排）或右侧（竖排）、纯假名且显著更小的注音框（兼容 DBNet unclip 膨胀），消除日漫翻译中的重复小气泡。
+- **版本与验证（全部通过 · 0 警告）**：
+  - 同步 `copycat/Cargo.toml`、`launcher/Cargo.toml`、3 个 `.rc` 文件及双方 `Cargo.lock` 至 **`1.3.5`**。
+  - `copycat` **`81/81`** + `launcher`/`installer` **`4+4`** + CI 一致性校验 + `deps-manifest.json` `7/7` + **`20/20` OCR 回归（`--release`，`2.89s`，全部 `drop=0`）** + **8 组日漫/混排/单行韩文 + `src_romance_manga.png`（全命中，振假名 `7/7` 剔除剩 `2` 块，混排图 `6/6` `drop=0`）** + **`24/24` E2E** + **`8/8` Mock 拒识/拒译**（冷缓存全 8 拒译请求数 **`15 → 8`**）+ 3 个 EXE PE `VERSIONINFO=1.3.5` 核验。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`03d83fcbf45509234bac9748729fe7a803ceecda6ccf2557ba4eb1fd0f75773a`（`37.21 MiB`）
+  - `CopyCat-Setup.exe`：`abe50284fb185cb41ee0b4fd14a9d84000df424eae3897b48ae52b65a5187de0`（`37.25 MiB`）
+  - Payload `CCPAYL2`：`8ab022ec53c6e598896c97e29d7a01e132665cb87131d0560da9e70508cbd769`
+
+---
+
+## [v1.3.4] - 2026-12-29（修订版 · GitHub 历史）
 - **新增：内置「检查更新」功能**（`core/update.rs` / `core/config.rs` / `ui/tray.rs` / `app.rs` / `ui/settings.rs` / `ui/ipc.rs` / `ui/assets/main.{html,js}`）：
   - **双入口一键检查**：托盘右键新增 `↻ 检查更新`；设置页底部新增「版本与更新」卡片（动态显示当前版本号、`检查更新`、`打开 Releases` / `前往下载 vX.Y.Z`、纯文本更新摘要）。
   - **可选启动静默检查**：新增 `auto_check_update`（默认 `false`，保持纯离线启动；开启后仅在发现新版时轻提示）。
