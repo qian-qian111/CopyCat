@@ -4,7 +4,34 @@
 
 ---
 
-## [v1.3.5] - 2026-12-30（GitHub Latest）
+## [v1.3.6] - 2027-01-01（GitHub Latest）
+- **精简控制胶囊为 4 键**：移除低实用性的「穿透」按钮，胶囊调整为 `看原文 | 钉住 | 字号 | ×`（`256dp`），切分更宽松清晰。
+- **重做「钉住」便利贴跟随引擎（`strip+guard` 高帧率架构）**（`capture/mod.rs` / `ocr/uia.rs` / `ui/translate_overlay.rs`）：
+  - **自动直穿滚轮 + 跨应用临时隐藏**：进入「钉住」自动启用 `WS_EX_TRANSPARENT`（鼠标在卡片上也能顺滑上下滚），并绑定源窗口 `source_hwnd`——切去其他应用或最小化时临时隐藏，切回自动恢复原位；Smart Lock 在钉住态下暂停自动重译防自截。
+  - **为什么不让 UIA 驱动实时动画**：实测 Edge/Chromium 的 `UIA BoundingRectangle()` 仅在主线程布局提交时按段跳变（约 15–30 Hz，有明显“瞬移感”），且滑出个别锚点易误报 `anchor gone`；因此实时运动统一改由 **GPU 合成像素窄条带**驱动，UIA 退居幕后作为 **`DocGuard`**（每 `180ms` 校验视口矩形与 URL 切页秒隐藏）与**停稳 ≥ 1s 后的 `ScrollAnchor` 零漂移静默微校**。
+  - **140–194 FPS 高帧率优化**：
+    - `StripCapture` 复用持久化 `CreateDIBSection` 映射指针 + 纯 `SRCCOPY`（去掉 `CAPTUREBLT`，零每帧 GDI 创建/销毁与 `GetDIBits` 拷贝），并支持按 `DocGuard` 顶边做 `192 × ≤960 px` 垂直子带读回（砍半读回开销）；
+    - RAII `TimerResGuard`（`timeBeginPeriod(1)`）+ 取消活跃滚动期多余 `sleep` + 按 `display_refresh_hz()` 自适应 `120–240 Hz` VSync 节奏；空闲期每 `6ms` 仅读原子 `wheel_seq`（近 `0%` CPU）；
+    - 未改变裁切边缘的纯纵向平移改走**位置专用 `UpdateLayeredWindow`**（跳过位图与尺寸重传）+ 去掉冗余 `SetWindowPos` + `MOVE_PENDING` 消息合并；
+    - `ScrollScratch` 零堆分配匹配：先比相邻帧（静止尾巴帧 `0.02ms` 秒退）+ `±72px` 局部快搜 + O(1) `reconcile_anchor_local`（`next_dy ± 14px` 微校，消除 `3–4ms` 全搜索尖峰）+ 防周期色块误跳护栏。
+  - **减轻滑动漏原文 & 胶囊体验细节**：
+    - 连续同向平滑滚动 ≥ 2 帧启用保守 `0.55×` 延迟前馈（限幅 `±12px`，停稳/歧义帧立刻归零）；
+    - 卡片防漏边外扩由 `1dp` 调整为 **`4dp × 2dp`**；
+    - 钉住后顶边滑入工具栏时胶囊稳停在 `vp_top + 6`（不再跳进正文中央挡字或吞滚轮），并为胶囊补充 `WM_MOUSEWHEEL` 转发；
+    - 取消钉住折叠 `scroll_dy` 时同步平移 `blocks` 坐标，避免后续切字号/看原文偏移。
+- **已知边界说明**：纯桌面跨进程 `BitBlt` 在猛甩滚轮瞬间物理上仍可能有几毫秒微差；默认状态 Edge 若处于懒加载无障碍模式（`doc_url=false`），切页隐藏由 `PageChanged×2` 兜底。
+- **版本与验证（全部通过 · 0 警告）**：
+  - 同步 `copycat/Cargo.toml`、`launcher/Cargo.toml`、3 个 `.rc` 文件及双方 `Cargo.lock` 至 **`1.3.6`**。
+  - `copycat` **`82/82`** + `launcher`/`installer` **`4+4`**（双仓 `--locked` 通过）+ CI 一致性校验 + `node --check main.js` + `deps-manifest.json` `7/7` + 3 个 EXE PE `VERSIONINFO=1.3.6` 核验。
+  - 上一轮 `180 Hz` 实测（改动与发版包代码一致）：`sticky_pin_e2e.py` **`9/9`**（`fps=150.0`、`avg_cap=5.52ms`、`avg_match=0.14ms`）、真实 Edge `uia_edge_e2e.py` `8/9`（`fps=140.2`、`avg_cap=5.37ms`、`avg_match=0.70ms`、`drift=(0,0)`、`drift_bot=0`）、`e2e_test.py` **`23/23`**。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`f443d49a6351853879fca1e92b269b2e7b16eac8fd9dbdcf4fd7639af765b3f4`（`37.25 MiB`）
+  - `CopyCat-Setup.exe`：`3d3557e6684f001844b77117ceaf2b4eb1b7a8e69efaad8e36a144e6504453cb`（`37.29 MiB`）
+  - Payload `CCPAYL2`：`5895b0ff1805616bb01fd5f49937ad78d7f1261f825a3974de3a24769a8a97c1`
+
+---
+
+## [v1.3.5] - 2026-12-30（GitHub 历史）
 - **混语种单图与单行韩文逐行重试**（`ocr/native/mod.rs`）：
   - `auto` 模式由原先“整图丢弃率过半才切换韩文模型”升级为**逐行候选重试**：仅对丢弃 / 空白 / 低置信度（`< 0.85`）的候选行复用 `crops` 单独调用韩文 `PP-OCRv5` 识别，并移除 `total_boxes >= 2` 限制以支持单行韩文截图。
   - `should_replace_line_with_korean()` 要求明确的 Hangul 音节证据与置信度余量（保留行需 `>= 2` 音节且 `+0.08`，含假名行需 `+0.12`），避免误劫持中/英/日/公式行，也不破坏同一张图里原本准确的中/英/日识别结果。

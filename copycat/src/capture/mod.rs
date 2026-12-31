@@ -453,6 +453,359 @@ pub fn fingerprint_changed_cells(a: &[u8; 64], b: &[u8; 64]) -> usize {
         .count()
 }
 
+/// 窗口客户区纵向滚动跟踪用条带（横向降采样、纵向尽量保持 1px 精度，含灰度+RGB 与遮挡掩码排除自身覆盖层）。
+#[derive(Clone)]
+pub struct StripFrame {
+    pub vp: windows::Win32::Foundation::RECT,
+    pub w: usize,
+    pub h: usize,
+    pub y_step: usize,
+    pub gray: Vec<u8>,
+    /// 行优先 3 通道平均 RGB（用于在版式高度重复的网页/卡片列表中打破灰度周期峰平局）
+    pub rgb: Vec<u8>,
+    /// 1 = 真实底层窗口像素，0 = 被 CopyCat 覆盖层/胶囊遮挡的像素（匹配时跳过）
+    pub mask: Vec<u8>,
+}
+
+/// 查询主显示器当前真实刷新率（Hz）；失败时保守返回 60。
+pub fn display_refresh_hz() -> u32 {
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+    unsafe {
+        let mut dm = DEVMODEW::default();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+            && dm.dmDisplayFrequency > 1
+        {
+            return dm.dmDisplayFrequency;
+        }
+    }
+    60
+}
+
+/// 持久化 `CreateDIBSection` 窄条带抓屏器：
+/// - 复用同一 `HDC`/`HBITMAP` 与映射内存指针，零 `CreateCompatibleDC` / `DeleteObject` / `GetDIBits` / 大块 `Vec` 分配；
+/// - 使用 `SRCCOPY`（去掉 `CAPTUREBLT`），DWM 自动跳过自身 `WS_EX_LAYERED` 覆盖层与胶囊，大幅降低合成开销；
+/// - 单遍完成降采样与空白检测，供便利贴模式在 60/120/240 Hz 下紧贴 VSync 实时追踪。
+pub struct StripCapture {
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    bmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    buf_w: i32,
+    buf_h: i32,
+}
+
+impl Default for StripCapture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StripCapture {
+    pub fn new() -> Self {
+        Self {
+            mem_dc: windows::Win32::Graphics::Gdi::HDC::default(),
+            bmp: windows::Win32::Graphics::Gdi::HBITMAP::default(),
+            old: HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+            buf_w: 0,
+            buf_h: 0,
+        }
+    }
+
+    unsafe fn release_dib(&mut self) {
+        if !self.mem_dc.is_invalid() {
+            SelectObject(self.mem_dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+            let _ = DeleteDC(self.mem_dc);
+            self.mem_dc = windows::Win32::Graphics::Gdi::HDC::default();
+            self.bmp = windows::Win32::Graphics::Gdi::HBITMAP::default();
+            self.old = HGDIOBJ::default();
+            self.bits = std::ptr::null_mut();
+            self.buf_w = 0;
+            self.buf_h = 0;
+        }
+    }
+
+    unsafe fn ensure_dib(
+        &mut self,
+        screen: windows::Win32::Graphics::Gdi::HDC,
+        w: i32,
+        h: i32,
+    ) -> bool {
+        if !self.mem_dc.is_invalid() && self.buf_w == w && self.buf_h == h && !self.bits.is_null() {
+            return true;
+        }
+        self.release_dib();
+        let mem = CreateCompatibleDC(screen);
+        if mem.is_invalid() {
+            return false;
+        }
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(bmp) = windows::Win32::Graphics::Gdi::CreateDIBSection(
+            mem,
+            &bi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        ) else {
+            let _ = DeleteDC(mem);
+            return false;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            return false;
+        }
+        let old = SelectObject(mem, HGDIOBJ(bmp.0));
+        self.mem_dc = mem;
+        self.bmp = bmp;
+        self.old = old;
+        self.bits = bits as *mut u8;
+        self.buf_w = w;
+        self.buf_h = h;
+        true
+    }
+
+    /// 原地抓取目标客户区（或水平/垂直子带 `[band_x] × [cap_y]`）至可复用 `out`（稳定后零堆分配）。
+    /// `out.vp` 始终保持完整客户区矩形，避免垂直子带裁剪导致覆盖层提前被裁掉。
+    pub fn capture_band_into(
+        &mut self,
+        hwnd_raw: isize,
+        strip_w: usize,
+        band_x: Option<(i32, i32)>,
+        cap_y: Option<(i32, i32)>,
+        exclude_rects: &[windows::Win32::Foundation::RECT],
+        out: &mut StripFrame,
+    ) -> bool {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{ClientToScreen, GdiFlush};
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindow};
+
+        if hwnd_raw == 0 || strip_w == 0 {
+            return false;
+        }
+        let (vp, cap_x, cap_top, cw, ch) = unsafe {
+            let hwnd = HWND(hwnd_raw as *mut _);
+            if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            let mut cli_rc = RECT::default();
+            if GetClientRect(hwnd, &mut cli_rc).is_err() {
+                return false;
+            }
+            let mut pt0 = POINT { x: 0, y: 0 };
+            if !ClientToScreen(hwnd, &mut pt0).as_bool() {
+                return false;
+            }
+            let cli_w = cli_rc.right - cli_rc.left;
+            let cli_h = cli_rc.bottom - cli_rc.top;
+            if cli_w <= 32 || cli_h <= 64 || cli_w > 8192 || cli_h > 8192 {
+                return false;
+            }
+            let vp = RECT {
+                left: pt0.x,
+                top: pt0.y,
+                right: pt0.x + cli_w,
+                bottom: pt0.y + cli_h,
+            };
+            let (bx0, bx1) = match band_x {
+                Some((x0, x1)) => (
+                    x0.clamp(vp.left, vp.right - 32),
+                    x1.clamp(vp.left + 32, vp.right),
+                ),
+                None => (vp.left, vp.right),
+            };
+            let (by0, by1) = match cap_y {
+                Some((y0, y1)) if cli_h > 128 => (
+                    y0.clamp(vp.top, vp.bottom - 120),
+                    y1.clamp(vp.top + 120, vp.bottom),
+                ),
+                _ => (vp.top, vp.bottom),
+            };
+            let bw = (bx1 - bx0).max(32);
+            let bh = (by1 - by0).max(64);
+            (vp, bx0, by0, bw, bh)
+        };
+        let Some(buf_len) = checked_bgra_len(cw, ch) else {
+            return false;
+        };
+
+        let bgra: &[u8] = unsafe {
+            let screen = GetDC(HWND(std::ptr::null_mut()));
+            if screen.is_invalid() {
+                return false;
+            }
+            if !self.ensure_dib(screen, cw, ch) {
+                ReleaseDC(HWND(std::ptr::null_mut()), screen);
+                return false;
+            }
+            // 使用纯 SRCCOPY（不带 CAPTUREBLT），让 DWM 原生跳过 CopyCat 分层覆盖层并减少同步开销
+            let ok = BitBlt(self.mem_dc, 0, 0, cw, ch, screen, cap_x, cap_top, SRCCOPY).is_ok();
+            let _ = GdiFlush();
+            ReleaseDC(HWND(std::ptr::null_mut()), screen);
+            if !ok {
+                return false;
+            }
+            std::slice::from_raw_parts(self.bits, buf_len)
+        };
+
+        let y_step = if ch > 1200 { 2usize } else { 1usize };
+        let sh = (ch as usize) / y_step;
+        let cwu = cw as usize;
+        let cells = strip_w * sh;
+        out.vp = vp;
+        out.w = strip_w;
+        out.h = sh;
+        out.y_step = y_step;
+        out.gray.resize(cells, 0);
+        out.rgb.resize(cells * 3, 0);
+        out.mask.resize(cells, 1);
+
+        // 栈上最多记录 4 个排除矩形（零堆分配）
+        let mut local_ex = [(0i32, 0i32, 0i32, 0i32); 4];
+        let mut ex_n = 0usize;
+        for r in exclude_rects {
+            if ex_n >= 4 {
+                break;
+            }
+            if r.right > r.left && r.bottom > r.top {
+                local_ex[ex_n] = (
+                    r.left - cap_x - 3,
+                    r.top - cap_top - 3,
+                    r.right - cap_x + 3,
+                    r.bottom - cap_top + 3,
+                );
+                ex_n += 1;
+            }
+        }
+        let ex_slice = &local_ex[..ex_n];
+
+        let mut min_l = 255u8;
+        let mut max_l = 0u8;
+        let mut sum_l = 0u64;
+        let mut unoccl_cnt = 0u64;
+
+        for ry in 0..sh {
+            let src_y = ry * y_step;
+            let sy_i = src_y as i32;
+            let row_off = src_y * cwu * 4;
+            for gx in 0..strip_w {
+                let x0 = gx * cwu / strip_w;
+                let x1 = ((gx + 1) * cwu / strip_w).max(x0 + 1).min(cwu);
+                let x0_i = x0 as i32;
+                let x1_i = x1 as i32;
+                let occluded = ex_slice
+                    .iter()
+                    .any(|&(ex0, ey0, ex1, ey1)| sy_i >= ey0 && sy_i < ey1 && x1_i > ex0 && x0_i < ex1);
+                let idx = ry * strip_w + gx;
+                if occluded {
+                    out.mask[idx] = 0;
+                    continue;
+                }
+                out.mask[idx] = 1;
+                let mut sum_r = 0u32;
+                let mut sum_g = 0u32;
+                let mut sum_b = 0u32;
+                let step_x = ((x1 - x0) / 8).max(1);
+                let mut cnt = 0u32;
+                let mut x = x0;
+                while x < x1 {
+                    let i = row_off + x * 4;
+                    sum_b += bgra[i] as u32;
+                    sum_g += bgra[i + 1] as u32;
+                    sum_r += bgra[i + 2] as u32;
+                    cnt += 1;
+                    x += step_x;
+                }
+                if cnt > 0 {
+                    let ar = (sum_r / cnt) as u8;
+                    let ag = (sum_g / cnt) as u8;
+                    let ab = (sum_b / cnt) as u8;
+                    let lum = ((ab as u32 * 114 + ag as u32 * 587 + ar as u32 * 299) / 1000) as u8;
+                    out.rgb[idx * 3] = ar;
+                    out.rgb[idx * 3 + 1] = ag;
+                    out.rgb[idx * 3 + 2] = ab;
+                    out.gray[idx] = lum;
+                    if lum < min_l {
+                        min_l = lum;
+                    }
+                    if lum > max_l {
+                        max_l = lum;
+                    }
+                    sum_l += lum as u64;
+                    unoccl_cnt += 1;
+                }
+            }
+        }
+        // 单遍空白检测：动态范围过小或几乎全黑则视作无效帧
+        unoccl_cnt > 0 && max_l.saturating_sub(min_l) >= 6 && (sum_l / unoccl_cnt) >= 3
+    }
+}
+
+impl Drop for StripCapture {
+    fn drop(&mut self) {
+        unsafe {
+            self.release_dib();
+        }
+    }
+}
+
+/// 从首帧条带中挑选纵向纹理最丰富、受遮挡最少的窄水平子带（如网页右侧配图栏/正文栏），用于 60Hz 高速无漂移跟踪。
+pub fn pick_best_tracking_band(full: &StripFrame, target_px: i32) -> Option<(i32, i32)> {
+    let vp_w = full.vp.right - full.vp.left;
+    if vp_w <= target_px + 64 || full.w < 16 || full.h < 32 {
+        return None;
+    }
+    let cols = ((target_px as usize * full.w) / vp_w.max(1) as usize).clamp(8, full.w / 2);
+    let mut best_score = 0f64;
+    let mut best_c0 = 0usize;
+    let step = (cols / 4).max(2);
+    let mut c0 = 0usize;
+    while c0 + cols <= full.w {
+        let mut score = 0f64;
+        let mut valid = 0u64;
+        let mut total = 0u64;
+        let mut y = 1usize;
+        while y < full.h {
+            for x in (c0..c0 + cols).step_by(2) {
+                total += 1;
+                let idx = y * full.w + x;
+                let pidx = (y - 1) * full.w + x;
+                if full.mask[idx] != 0 && full.mask[pidx] != 0 {
+                    score += full.gray[idx].abs_diff(full.gray[pidx]) as f64;
+                    valid += 1;
+                }
+            }
+            y += 2;
+        }
+        if total > 0 && valid > (cols * full.h / 16) as u64 {
+            // 优先选遮挡率低的列（覆盖率平方加权），避免误选大半被译文卡片遮住的列
+            let unoccl = valid as f64 / total as f64;
+            let weighted = score * unoccl * unoccl;
+            if weighted > best_score {
+                best_score = weighted;
+                best_c0 = c0;
+            }
+        }
+        c0 += step;
+    }
+    if best_score < 1.0 {
+        return None;
+    }
+    let x0 = full.vp.left + (best_c0 as i32 * vp_w) / full.w as i32;
+    let x1 = (x0 + target_px).min(full.vp.right);
+    Some((x0, x1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
