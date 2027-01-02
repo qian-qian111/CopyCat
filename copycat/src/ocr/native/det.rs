@@ -50,6 +50,15 @@ pub(crate) fn detect_boxes(
 
     let mean = [0.485f32, 0.456f32, 0.406f32];
     let std = [0.229f32, 0.224f32, 0.225f32];
+    let mut lut_r = [0.0f32; 256];
+    let mut lut_g = [0.0f32; 256];
+    let mut lut_b = [0.0f32; 256];
+    for v in 0..256 {
+        let x = v as f32 / 255.0;
+        lut_r[v] = (x - mean[0]) / std[0];
+        lut_g[v] = (x - mean[1]) / std[1];
+        lut_b[v] = (x - mean[2]) / std[2];
+    }
     let pad_val = [-mean[0] / std[0], -mean[1] / std[1], -mean[2] / std[2]];
     let plane = rw * rh;
     let mut input = vec![0.0f32; 3 * plane];
@@ -62,9 +71,9 @@ pub(crate) fn detect_boxes(
         for x in 0..w {
             let s = row_src + x * 3;
             let d = row_dst + x;
-            input[d] = (rgb[s] as f32 / 255.0 - mean[0]) / std[0];
-            input[plane + d] = (rgb[s + 1] as f32 / 255.0 - mean[1]) / std[1];
-            input[2 * plane + d] = (rgb[s + 2] as f32 / 255.0 - mean[2]) / std[2];
+            input[d] = lut_r[rgb[s] as usize];
+            input[plane + d] = lut_g[rgb[s + 1] as usize];
+            input[2 * plane + d] = lut_b[rgb[s + 2] as usize];
         }
     }
 

@@ -689,6 +689,21 @@ impl StripCapture {
         }
         let ex_slice = &local_ex[..ex_n];
 
+        // 预计算列区间 LUT（消除内层 6 万次整数除法），固定点亮度 >> 10 替换 / 1000
+        let use_lut = strip_w <= 128;
+        let mut x0_lut = [0usize; 128];
+        let mut x1_lut = [0usize; 128];
+        let mut step_lut = [1usize; 128];
+        if use_lut {
+            for gx in 0..strip_w {
+                let x0 = gx * cwu / strip_w;
+                let x1 = ((gx + 1) * cwu / strip_w).max(x0 + 1).min(cwu);
+                x0_lut[gx] = x0;
+                x1_lut[gx] = x1;
+                step_lut[gx] = ((x1 - x0) / 8).max(1);
+            }
+        }
+
         let mut min_l = 255u8;
         let mut max_l = 0u8;
         let mut sum_l = 0u64;
@@ -698,24 +713,33 @@ impl StripCapture {
             let src_y = ry * y_step;
             let sy_i = src_y as i32;
             let row_off = src_y * cwu * 4;
+            let row_has_excl =
+                !ex_slice.is_empty() && ex_slice.iter().any(|&(_, ey0, _, ey1)| sy_i >= ey0 && sy_i < ey1);
+            let row_idx = ry * strip_w;
             for gx in 0..strip_w {
-                let x0 = gx * cwu / strip_w;
-                let x1 = ((gx + 1) * cwu / strip_w).max(x0 + 1).min(cwu);
-                let x0_i = x0 as i32;
-                let x1_i = x1 as i32;
-                let occluded = ex_slice
-                    .iter()
-                    .any(|&(ex0, ey0, ex1, ey1)| sy_i >= ey0 && sy_i < ey1 && x1_i > ex0 && x0_i < ex1);
-                let idx = ry * strip_w + gx;
-                if occluded {
-                    out.mask[idx] = 0;
-                    continue;
+                let (x0, x1, step_x) = if use_lut {
+                    (x0_lut[gx], x1_lut[gx], step_lut[gx])
+                } else {
+                    let a = gx * cwu / strip_w;
+                    let b = ((gx + 1) * cwu / strip_w).max(a + 1).min(cwu);
+                    (a, b, ((b - a) / 8).max(1))
+                };
+                let idx = row_idx + gx;
+                if row_has_excl {
+                    let x0_i = x0 as i32;
+                    let x1_i = x1 as i32;
+                    if ex_slice
+                        .iter()
+                        .any(|&(ex0, ey0, ex1, ey1)| sy_i >= ey0 && sy_i < ey1 && x1_i > ex0 && x0_i < ex1)
+                    {
+                        out.mask[idx] = 0;
+                        continue;
+                    }
                 }
                 out.mask[idx] = 1;
                 let mut sum_r = 0u32;
                 let mut sum_g = 0u32;
                 let mut sum_b = 0u32;
-                let step_x = ((x1 - x0) / 8).max(1);
                 let mut cnt = 0u32;
                 let mut x = x0;
                 while x < x1 {
@@ -730,7 +754,8 @@ impl StripCapture {
                     let ar = (sum_r / cnt) as u8;
                     let ag = (sum_g / cnt) as u8;
                     let ab = (sum_b / cnt) as u8;
-                    let lum = ((ab as u32 * 114 + ag as u32 * 587 + ar as u32 * 299) / 1000) as u8;
+                    // 117/1024≈0.114, 601/1024≈0.587, 306/1024≈0.299（±0.5 LSB，零除法）
+                    let lum = ((ab as u32 * 117 + ag as u32 * 601 + ar as u32 * 306) >> 10) as u8;
                     out.rgb[idx * 3] = ar;
                     out.rgb[idx * 3 + 1] = ag;
                     out.rgb[idx * 3 + 2] = ab;

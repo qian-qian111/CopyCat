@@ -651,6 +651,10 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
                 .collect(),
         };
         let mut idx = 0usize;
+        let mut rec_lut = [0.0f32; 256];
+        for v in 0..256 {
+            rec_lut[v] = (v as f32 / 255.0 - 0.5) / 0.5;
+        }
         while idx < active_order.len() {
             let start = idx;
             let min_w = crops[active_order[start]].nw;
@@ -675,9 +679,9 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
                     for x in 0..c.nw {
                         let s = (y * c.nw + x) * 3;
                         let d = y * batch_w + x;
-                        input[base + d] = (c.rgb48[s] as f32 / 255.0 - 0.5) / 0.5;
-                        input[base + plane + d] = (c.rgb48[s + 1] as f32 / 255.0 - 0.5) / 0.5;
-                        input[base + 2 * plane + d] = (c.rgb48[s + 2] as f32 / 255.0 - 0.5) / 0.5;
+                        input[base + d] = rec_lut[c.rgb48[s] as usize];
+                        input[base + plane + d] = rec_lut[c.rgb48[s + 1] as usize];
+                        input[base + 2 * plane + d] = rec_lut[c.rgb48[s + 2] as usize];
                     }
                 }
             }

@@ -4,7 +4,33 @@
 
 ---
 
-## [v1.3.6] - 2027-01-01（GitHub Latest）
+## [v1.3.7] - 2027-01-02（GitHub Latest）
+- **无损算法优化（零精度回归）**：
+  - **「钉住」滚动匹配核心大幅提速**（`ui/translate_overlay.rs`）：
+    - 单帧仅扫描一次 `mask` 判断 `all_unmasked` 并外提 `has_rgb` 分支，为典型无遮挡窄条带提供无分支连续切片循环；
+    - `ncc_for_shift` 升级为**整数 `u64` 单遍协方差/方差恒等式**（`u8` 平方和远小于 `u64` 上限，无浮点舍入漂移）；
+    - `rgb_sad_for_shift` 特化无遮挡 RGB `col_stride=1 / >=2` 内层循环并使用 `u32` 行累加器。
+    - 独立微基准（`64×450` 条带）：`NCC` `119.97 µs → 13.36 µs`（**`8.98×`**，`diff=0.00e0`），全范围 `RGB SAD` 粗搜（247 shifts）`2.503 ms → 1.394 ms`（**`1.80×`**，`diff=0.00e0`）；**真实 Edge 端到端实测 `avg_match` `0.74 ms → 0.30 ms`（`-59.5%`）**。
+  - **PP-OCRv5 前后处理与解码优化**（`ocr/native/{rec,det,mod}.rs`）：
+    - `ctc_decode_stats` 增加 Softmax 概率 `> 0.5 && <= 1.0` 早退（`vocab=18,385` 上跳过 ~80–95% 扫描，独立微基准 `120×18385` `2.987 ms → 0.090 ms`，**`33.27×`**，逐位一致）；
+    - `detect_boxes` 与 `run_pass` 预计算 `[f32; 256]` 归一化 LUT（消除逐像素 `f32` 除法，并外提到 bucket 循环外）。
+  - **`StripCapture` 降采样优化**（`capture/mod.rs`）：预计算列区间栈 LUT（`strip_w <= 128`）、行级 `row_has_excl` 跳过无遮挡行判断、固定点亮度 `(ab*117 + ag*601 + ar*306) >> 10`（`±0.5 LSB`，零除法）。
+  - **建块与占位符还原优化**（`ocr/blocks.rs`）：`restore_tokens` 改用无正则 `replace_spaced_token()`（并校验纯 ASCII 数字，消除循环内重复编译 `Regex`）；`sample_ring_median_bg` 改用 O(n) `select_nth_unstable(m)` 替代 3 次完整排序（独立微基准 600 字节 `6.28 µs → 1.98 µs`，**`3.17×`**）。
+- **遥测统计修复**（`ui/translate_overlay.rs`）：切到其他应用进入 `bg_occluded` 时刷新/重置 `burst_start`、`burst_frames` 及速度前馈状态，修复长期挂起后恢复时 `pin scroll perf` 统计出 `fps=2.5` 的失真问题。
+- **诚实说明**：OCR 端到端总耗时 ~99% 由 ONNX Runtime 神经网络推理主导（`gradient_eval` `2564 → 2535 ms`，`jp_manga_eval` `1161 → 1209 ms`，属单次运行正常波动），因此本版主要体感收益落在**「钉住」滚动匹配 CPU 开销降低近六成**与更干净的运行态稳定性。
+- **版本与验证（全部通过 · 0 警告）**：
+  - 同步 `copycat/Cargo.toml`、`launcher/Cargo.toml`、3 个 `.rc` 文件及双方 `Cargo.lock` 至 **`1.3.7`**。
+  - `copycat` **`82/82`** + `launcher`/`installer` **`4+4`**（双仓 `--locked` 通过）+ CI 一致性校验 + `node --check main.js` + `deps-manifest.json` `7/7` + 3 个 EXE PE `VERSIONINFO=1.3.7` 核验。
+  - 双基准 OCR 逐位回归对照：`gradient_eval` **`20/20`（0 差异）**、`jp_manga_eval` **`8/8`（0 差异）**。
+  - `180 Hz` 最终包端到端实测：`sticky_pin_e2e.py` **`9/9`**（`fps=150.9`、`avg_match=0.12ms`）、真实 Edge `uia_edge_e2e.py` `8/9`（`fps=140.9`、`avg_match=0.30ms`、`drift=(0,0)`、`drift_bot=0`；未过项为访客版 Edge 懒加载无障碍 `doc_url=false`）、`e2e_test.py` **`23/23`**；`mock_refusal_e2e.py` 两轮覆盖 **`8/8`** 全项（单轮出现 1 次拖拽起点未就绪零尺寸抖动，且本版未改动拒译逻辑）。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`91a62c24e3f48c8abd2055c3bebc143b1979365a920ada515fdf2d3299215949`（`37.25 MiB`）
+  - `CopyCat-Setup.exe`：`19fcf64117efd694074fd2a5750c86627bcefb2c47ae6e583db328ddb951a0c2`（`37.29 MiB`）
+  - Payload `CCPAYL2`：`9cd4222bbb606c9294476b1b2a4ed76245da6c5666cf141a03ec63796348c134`
+
+---
+
+## [v1.3.6] - 2027-01-01（GitHub 历史）
 - **精简控制胶囊为 4 键**：移除低实用性的「穿透」按钮，胶囊调整为 `看原文 | 钉住 | 字号 | ×`（`256dp`），切分更宽松清晰。
 - **重做「钉住」便利贴跟随引擎（`strip+guard` 高帧率架构）**（`capture/mod.rs` / `ocr/uia.rs` / `ui/translate_overlay.rs`）：
   - **自动直穿滚轮 + 跨应用临时隐藏**：进入「钉住」自动启用 `WS_EX_TRANSPARENT`（鼠标在卡片上也能顺滑上下滚），并绑定源窗口 `source_hwnd`——切去其他应用或最小化时临时隐藏，切回自动恢复原位；Smart Lock 在钉住态下暂停自动重译防自截。

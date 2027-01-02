@@ -86,13 +86,39 @@ pub fn protect_tokens(text: &str) -> ProtectedText {
     ProtectedText { masked: out, tokens }
 }
 
+/// 无正则快速替换带可选空白的 `⟦ i ⟧` 占位符（避免循环内重复编译 Regex）。
+fn replace_spaced_token(input: &str, idx: usize, tok: &str) -> (String, bool) {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut hit = false;
+    while let Some(pos) = rest.find('⟦') {
+        out.push_str(&rest[..pos]);
+        let after_open = &rest[pos + '⟦'.len_utf8()..];
+        if let Some(close) = after_open.find('⟧') {
+            let inner = after_open[..close].trim();
+            if !inner.is_empty()
+                && inner.bytes().all(|b| b.is_ascii_digit())
+                && inner.parse::<usize>().ok() == Some(idx)
+            {
+                out.push_str(tok);
+                rest = &after_open[close + '⟧'.len_utf8()..];
+                hit = true;
+                continue;
+            }
+        }
+        out.push('⟦');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    (out, hit)
+}
+
 /// 还原 `⟦k⟧` 占位符，兼容模型偶尔添加的空格（`⟦ 0 ⟧`）。
 /// 返回 `(还原后文本, 仍缺失的占位符数量)`。
 pub fn restore_tokens(translated: &str, tokens: &[String]) -> (String, usize) {
     if tokens.is_empty() {
         return (translated.to_string(), 0);
     }
-    use regex::Regex;
     let mut out = translated.to_string();
     let mut missing = 0usize;
     for (i, tok) in tokens.iter().enumerate() {
@@ -101,12 +127,10 @@ pub fn restore_tokens(translated: &str, tokens: &[String]) -> (String, usize) {
             out = out.replace(&exact, tok);
             continue;
         }
-        let pat = format!(r"⟦\s*{i}\s*⟧");
-        if let Ok(re) = Regex::new(&pat) {
-            if re.is_match(&out) {
-                out = re.replace_all(&out, regex::NoExpand(tok.as_str())).into_owned();
-                continue;
-            }
+        let (replaced, hit) = replace_spaced_token(&out, i, tok);
+        if hit {
+            out = replaced;
+            continue;
         }
         // 若模型已原样输出真实 token（如 `[12]` 或 URL），视作未丢失
         if out.contains(tok) {
@@ -706,11 +730,12 @@ fn sample_ring_median_bg(frame: &Frame, x1: i32, y1: i32, x2: i32, y2: i32) -> [
     if rs.is_empty() {
         return [250, 250, 248];
     }
-    rs.sort_unstable();
-    gs.sort_unstable();
-    bs.sort_unstable();
+    // O(n) 线性选择中位数（替代 3 次完整排序）
     let m = rs.len() / 2;
-    let mut rgb = [rs[m], gs[m], bs[m]];
+    let (_, mr, _) = rs.select_nth_unstable(m);
+    let (_, mg, _) = gs.select_nth_unstable(m);
+    let (_, mb, _) = bs.select_nth_unstable(m);
+    let mut rgb = [*mr, *mg, *mb];
     // 避开悬浮层透明色键 RGB(255, 0, 254)
     if rgb == [255, 0, 254] {
         rgb[2] = 253;
