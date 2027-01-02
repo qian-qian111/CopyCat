@@ -436,6 +436,46 @@ fn join_segment_texts(parts: &[String]) -> String {
     out
 }
 
+/// 判断某行是否值得进入韩文逐行重试（避免纯英/中/日图里单个微小图标/噪点误触发 ~500ms 韩文模型冷加载）。
+fn should_queue_kr_retry(
+    box_w: f32,
+    box_h: f32,
+    dropped_low_conf: bool,
+    empty_or_garbage: bool,
+    line: Option<(&str, f32)>,
+    retry_conf: f32,
+) -> bool {
+    let min_dim = box_w.min(box_h);
+    let max_dim = box_w.max(box_h);
+    if min_dim < 10.0 || max_dim < 18.0 || (box_w * box_h) < 200.0 {
+        return false;
+    }
+    if dropped_low_conf || empty_or_garbage {
+        return true;
+    }
+    let Some((txt, conf)) = line else {
+        return false;
+    };
+    if conf >= retry_conf {
+        return false;
+    }
+    // 明显是干净英文/数字短词且置信度尚可时，不浪费韩文模型冷加载与推理
+    if conf >= 0.72 {
+        let alnum = txt.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+        let all_ascii_prose = txt
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || ".,:;!?-_/'\"()[]".contains(c));
+        if alnum >= 3 && all_ascii_prose {
+            return false;
+        }
+    }
+    // 明显含假名且置信度尚可的日文行同样跳过（极低置信日文仍保留重试机会）
+    if conf >= 0.75 && crate::ocr::blocks::has_kana(txt) {
+        return false;
+    }
+    true
+}
+
 /// 判定逐行韩文重试结果是否优于原中/英/日识别结果（严格要求 Hangul 证据与置信度余量，防误劫持）。
 fn should_replace_line_with_korean(
     def: Option<(&str, f32)>,
@@ -810,9 +850,15 @@ pub fn recognize_raw(frame: &Frame) -> Result<RawOcrOutput, String> {
         let mut mask = vec![false; evals.len()];
         let mut cand_count = 0usize;
         for (li, ev) in evals.iter().enumerate() {
-            let retry = ev.dropped_low_conf
-                || ev.empty_or_garbage
-                || ev.line.as_ref().is_some_and(|l| l.conf < KR_RETRY_CONF);
+            let ob = line_boxes[li];
+            let retry = should_queue_kr_retry(
+                ob[2] - ob[0],
+                ob[3] - ob[1],
+                ev.dropped_low_conf,
+                ev.empty_or_garbage,
+                ev.line.as_ref().map(|l| (l.text.as_str(), l.conf)),
+                KR_RETRY_CONF,
+            );
             if retry {
                 mask[li] = true;
                 cand_count += 1;
@@ -1353,5 +1399,21 @@ mod tests {
             Some(("またね", 0.72)),
             Some(("마타네", 0.95))
         ));
+    }
+
+    #[test]
+    fn korean_retry_gate_skips_tiny_icons_and_clean_ascii_or_kana() {
+        // 微小图标/圆点/细竖线不触发韩文冷加载
+        assert!(!should_queue_kr_retry(12.0, 12.0, true, false, None, 0.85));
+        assert!(!should_queue_kr_retry(6.0, 26.0, true, false, None, 0.85));
+        // 单字韩文气泡 (>=18px 且面积 >=200) 及常规韩文行仍允许重试
+        assert!(should_queue_kr_retry(18.0, 18.0, true, false, None, 0.85));
+        assert!(should_queue_kr_retry(120.0, 24.0, true, false, None, 0.85));
+        // 干净英文/数字词 (conf>=0.72) 与清楚日文假名 (conf>=0.75) 跳过重试
+        assert!(!should_queue_kr_retry(80.0, 22.0, false, false, Some(("Claude", 0.80)), 0.85));
+        assert!(!should_queue_kr_retry(140.0, 24.0, false, false, Some(("またね", 0.78)), 0.85));
+        // 极低置信度误读（如 "E_1" 0.68 或低清日文 0.70）继续保留重试机会
+        assert!(should_queue_kr_retry(60.0, 22.0, false, false, Some(("E_1", 0.68)), 0.85));
+        assert!(should_queue_kr_retry(140.0, 24.0, false, false, Some(("またね", 0.70)), 0.85));
     }
 }

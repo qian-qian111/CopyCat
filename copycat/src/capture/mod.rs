@@ -658,7 +658,7 @@ impl StripCapture {
             std::slice::from_raw_parts(self.bits, buf_len)
         };
 
-        let y_step = if ch > 1200 { 2usize } else { 1usize };
+        let y_step = if ch > 840 { 2usize } else { 1usize };
         let sh = (ch as usize) / y_step;
         let cwu = cw as usize;
         let cells = strip_w * sh;

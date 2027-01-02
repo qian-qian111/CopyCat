@@ -4,7 +4,31 @@
 
 ---
 
-## [v1.3.7] - 2027-01-02（GitHub Latest）
+## [v1.3.8] - 2027-01-02（GitHub Latest）
+- **避免纯英/中/日截图误冷加载韩文 ONNX 模型（消除 ~500 ms 尖峰）**（`ocr/native/mod.rs`）：
+  - 基于本机真实日志定位：英文推文截图因单个微小图标/噪点框（`det=11 dropped=1`）触发 `korean_PP-OCRv5_mobile_rec.onnx` 冷加载，导致 `ocr` 从 `326 ms` 暴涨至 `800 ms`。
+  - 新增纯函数 `should_queue_kr_retry()` 并在逐行重试前过滤：
+    - 剔除微小图标/圆点/细竖线框（`min_dim < 10px` / `max_dim < 18px` / `area < 200`）；
+    - 跳过置信度尚可的干净纯 ASCII 英文/数字词（`conf >= 0.72` 且 `alnum >= 3`）及清楚的日文假名行（`conf >= 0.75`）；
+    - 仍保留 `>= 18×18` 单字韩文气泡、低置信误读及混排图里的韩文行 100% 召回。
+  - 新增对应单元测试 `korean_retry_gate_skips_tiny_icons_and_clean_ascii_or_kana`。
+- **2K/4K 无 UIA 文档视口场景下的抓带高度上限与采样同步优化**（`ui/translate_overlay.rs` / `capture/mod.rs`）：
+  - 当 `doc_guard` 不可用且视口高度 `> 1024 px` 时也启用 `PIN_BAND_MAX_H = 960` 上限（削减 2K/4K `BitBlt` 读回 33%–56%）；
+  - 将 `y_step = 2` 阈值由 `ch > 1200` 收紧至 `ch > 840`，避免裁剪后的 `960 px` 条带退回 `y_step = 1` 导致行数翻倍、抵消读取优化收益。
+- **测试脚本稳健性修复**（未进入发布二进制）：修复 `mock_refusal_e2e.py` 的 `GetCursorPos`/`ScreenToClient` `ctypes` 签名与光标到位等待，消除拖拽竞态抖动，复跑一次即 **`8/8`** 全绿。
+- **版本与验证（全部通过 · 0 警告）**：
+  - 同步 `copycat/Cargo.toml`、`launcher/Cargo.toml`、3 个 `.rc` 文件及双方 `Cargo.lock` 至 **`1.3.8`**。
+  - `copycat` **`83/83`** + `launcher`/`installer` **`4+4`**（双仓 `--locked` 通过）+ CI 一致性校验 + `node --check main.js` + `deps-manifest.json` `7/7` + 3 个 EXE PE `VERSIONINFO=1.3.8` 核验。
+  - 双基准 OCR 逐位回归对照：`gradient_eval` **`20/20`（0 差异，`2564 → 2440 ms`）**、`jp_manga_eval` **`8/8`（0 差异，`missed=[]`）**。
+  - `180 Hz` 端到端实测：`sticky_pin_e2e.py` **`9/9`**（`fps=151.6`、`avg_match=0.13ms`）、真实 Edge `uia_edge_e2e.py` `8/9`（`fps=136.1`、`avg_match=0.32ms`、`ocr=280ms`、`drift=(0,0)`、`drift_bot=0`；未过项为访客版 Edge 懒加载无障碍 `doc_url=false`）、`e2e_test.py` **`23/23`**、`mock_refusal_e2e.py` **`8/8`**。
+- **校验值**：
+  - `CopyCat-Portable.exe`：`b8da20fb30587fd7500f41c6b0030d3db0b9aec71a5241bf732e0dff38082e97`（`37.25 MiB`）
+  - `CopyCat-Setup.exe`：`930aa20d4956dde952bfc0d9c43fe86ca5e33e9d47be1d4c4247f512804274d4`（`37.29 MiB`）
+  - Payload `CCPAYL2`：`04e307a87629ac5fe306d6a076a8481ce729d8e6209ed2858ea93df0b4e301ae`
+
+---
+
+## [v1.3.7] - 2027-01-02（GitHub 历史）
 - **无损算法优化（零精度回归）**：
   - **「钉住」滚动匹配核心大幅提速**（`ui/translate_overlay.rs`）：
     - 单帧仅扫描一次 `mask` 判断 `all_unmasked` 并外提 `has_rgb` 分支，为典型无遮挡窄条带提供无分支连续切片循环；

@@ -2739,11 +2739,16 @@ fn start_pin_tracker_thread(src_hwnd: isize, probe_points: Vec<(i32, i32)>, fall
                 .as_ref()
                 .map(|d| d.doc_vp)
                 .or_else(|| settled_anchor.as_ref().map(|a| a.doc_vp));
-            let cap_y = doc_vp_floor.map(|d| {
-                let top = d.top;
-                let bot = (d.top + PIN_BAND_MAX_H).min(d.bottom);
-                (top, bot)
-            });
+            let cap_y = doc_vp_floor
+                .map(|d| {
+                    let top = d.top;
+                    let bot = (d.top + PIN_BAND_MAX_H).min(d.bottom);
+                    (top, bot)
+                })
+                .or_else(|| {
+                    let vh = vp.bottom - vp.top;
+                    (vh > PIN_BAND_MAX_H + 64).then_some((vp.top, vp.top + PIN_BAND_MAX_H))
+                });
             let excl = pin_exclude_rects();
             let mut capturer = crate::capture::StripCapture::new();
             let mut full_strip = crate::capture::StripFrame {
